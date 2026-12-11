@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'">
+  <title>Hoopmeter</title>
+  <meta name="description" content="Schat volume en gewicht van voorraadhopen op locatie. Je gegevens blijven op je toestel.">
+  <meta name="theme-color" content="#14212B" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0F1417" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Hoopmeter">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="balk" id="balk">
+    <button class="balk-terug" id="terug" type="button" aria-label="Terug" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15 5 8 12l7 7"/></svg>
+    </button>
+    <h1 class="balk-titel" id="titel">Hoopmeter</h1>
+  </header>
+
+  <div class="melding-opslag" id="melding-opslag" role="alert" hidden></div>
+  <div class="tip-installeren" id="tip-installeren" hidden></div>
+
+  <main id="inhoud" class="inhoud" tabindex="-1">
+    <p class="laden">Hoopmeter wordt geladen…</p>
+    <noscript><p class="laden">Hoopmeter werkt alleen met JavaScript aan.</p></noscript>
+  </main>
+
+  <nav class="tabs" id="tabs" aria-label="Hoofdmenu">
+    <a class="tab" href="#/" data-tab="projecten">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 18h18M5 18l4.5-8 3 4 2-3L19 18"/></svg>
+      <span>Projecten</span>
+    </a>
+    <a class="tab" href="#/materialen" data-tab="materialen">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16M9 4v16"/></svg>
+      <span>Materialen</span>
+    </a>
+    <a class="tab" href="#/meer" data-tab="meer">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg>
+      <span>Meer</span>
+    </a>
+  </nav>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <dialog class="dialoog" id="dialoog" aria-labelledby="dialoog-titel">
+    <form method="dialog" class="dialoog-vorm" id="dialoog-vorm">
+      <h2 id="dialoog-titel"></h2>
+      <p id="dialoog-tekst"></p>
+      <div id="dialoog-veld"></div>
+      <div class="dialoog-knoppen">
+        <button type="button" class="knop knop-secundair" id="dialoog-annuleer">Annuleren</button>
+        <button type="submit" class="knop knop-primair" id="dialoog-ok" value="ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
