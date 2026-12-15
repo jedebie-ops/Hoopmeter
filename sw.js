@@ -3,7 +3,7 @@
 // eerste bezoek ook zonder netwerk werkt.
 // LET OP: verhoog CACHE_VERSIE bij elke wijziging aan een app-bestand.
 
-const CACHE_VERSIE = 'hoopmeter-v1';
+const CACHE_VERSIE = 'hoopmeter-v2';
 
 const BESTANDEN = [
   './',
@@ -16,6 +16,9 @@ const BESTANDEN = [
   './js/dom.js',
   './js/schets.js',
   './js/rapport.js',
+  './js/velden.js',
+  './js/foto.js',
+  './js/kantel.js',
   './icons/icon.svg',
   './icons/icon-180.png',
   './icons/icon-192.png',
