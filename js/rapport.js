@@ -7,6 +7,9 @@ import {
   formatInvoer,
   formatDatum,
   matenTekst,
+  methodeCode,
+  methodeTekst,
+  bronTekst,
   maakCsv,
   veiligeBestandsnaam,
   VORMEN,
@@ -34,8 +37,9 @@ const pct = (f) => `${formatInvoer(f * 100)}%`;
 
 /**
  * Bouwt het rapport als element. `hopen` is één hoop (rapport per hoop) of alle hopen van het project.
+ * fotos: { [hoopId]: { src (data-URL), breedte, hoogte } } met de foto en de gezette lijnen.
  */
-export function maakRapport({ project, hopen, instellingen, gemaakt = new Date(), perHoop = false }) {
+export function maakRapport({ project, hopen, instellingen, gemaakt = new Date(), perHoop = false, fotos = {} }) {
   const rijen = hopen.map((h) => ({ hoop: h, r: berekenHoop(h, instellingen) }));
   const totaal = totaalHopen(rijen.map((x) => x.r));
   const titel = perHoop ? `Rapport ${hopen[0]?.naam ?? ''}` : `Rapport ${project.naam}`;
@@ -67,7 +71,7 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
     el('tbody', {}, rijen.map(({ hoop, r }) => el('tr', {},
       el('td', {}, hoop.naam, hoop.datum ? el('span', { class: 'klein' }, formatDatum(hoop.datum)) : null),
       el('td', {}, hoop.materiaalNaam || '–'),
-      el('td', {}, VORMEN[hoop.vorm]?.naam ?? '', el('br'), matenTekst(hoop.vorm, hoop.maten)),
+      el('td', {}, VORMEN[hoop.vorm]?.naam ?? '', el('br'), matenTekst(hoop.vorm, hoop.maten, hoop.matenBron)),
       el('td', { class: 'getal' }, r.volume === null ? 'maten onvolledig' : formatGetal(r.volume, 1)),
       el('td', { class: 'getal' }, r.sigma === null ? '' : `± ${formatGetal(r.sigma, 1)}`),
       el('td', { class: 'getal' }, r.dichtheid === null ? '–' : formatGetal(r.dichtheid, 2)),
@@ -86,16 +90,24 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
       : null,
   );
 
+  const maatTekst = (hoop, key) => {
+    const w = hoop.maten?.[key];
+    if (typeof w !== 'number') return 'niet ingevuld';
+    const bron = hoop.matenBron?.[key];
+    const gemeten = bron === 'foto' || bron === 'kantel';
+    return gemeten ? `${formatGetal(w, 2)} m (${bronTekst(bron, hoop.maatSigma?.[key])})` : `${formatGetal(w, 2)} m`;
+  };
   const details = rijen.map(({ hoop, r }) => el('section', { class: 'rapport-hoop' },
     el('h3', {}, hoop.naam),
     el('dl', { class: 'gegevens' },
-      el('dt', {}, 'Methode'), el('dd', {}, 'A: vorm en maten'),
+      el('dt', {}, 'Methode'), el('dd', {}, methodeTekst(hoop)),
       el('dt', {}, 'Vorm'), el('dd', {}, VORMEN[hoop.vorm]?.naam ?? ''),
       ...(VORMEN[hoop.vorm]?.maten ?? []).map((m) => [
         el('dt', {}, `${m.label} (${m.symbool})`),
-        el('dd', {}, typeof hoop.maten?.[m.key] === 'number' ? `${formatGetal(hoop.maten[m.key], 2)} m` : 'niet ingevuld'),
+        el('dd', {}, maatTekst(hoop, m.key)),
       ]),
-      el('dt', {}, 'Meetonzekerheid per maat'), el('dd', {}, `± ${formatGetal(r.meetOnzekerheid, 2)} m`),
+      el('dt', {}, methodeCode(hoop) === 'A' ? 'Meetonzekerheid per maat' : 'Meetonzekerheid per zelf ingevulde maat'),
+      el('dd', {}, `± ${formatGetal(r.meetOnzekerheid, 2)} m`),
       el('dt', {}, 'Vormafwijking'), el('dd', {}, pct(r.vormAfwijking)),
       el('dt', {}, 'Materiaal'), el('dd', {}, hoop.materiaalNaam || '–'),
       el('dt', {}, 'Dichtheid (indicatief)'), el('dd', {}, r.dichtheid === null ? '–' : `${formatGetal(r.dichtheid, 2)} t/m³`),
@@ -106,11 +118,21 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
       el('dt', {}, 'Gewicht'), el('dd', {}, r.ton === null ? '–' : [el('span', { class: 'heel' }, `${formatGetal(r.ton, 1)} ton`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigmaTon, 1)} ton`)]),
     ),
     hoop.notities ? el('p', {}, el('strong', {}, 'Notities: '), hoop.notities) : null,
+    fotos[hoop.id]
+      ? el('figure', { class: 'rapport-foto' },
+        el('img', { src: fotos[hoop.id].src, width: String(fotos[hoop.id].breedte), height: String(fotos[hoop.id].hoogte), alt: `Foto van ${hoop.naam} met de gezette meetlijnen` }),
+        el('figcaption', {}, 'Foto met referentie (geel), voetlijn (blauw), hoogte (rood) en bovenkant (groen).'))
+      : null,
   ));
+  const metB = hopen.some((h) => methodeCode(h).includes('B'));
+  const metC = hopen.some((h) => methodeCode(h).includes('C'));
 
   const aannames = el('ul', {},
     el('li', {}, 'Methode A: het volume is berekend met een vaste vorm. Een echte hoop wijkt daar altijd wat van af.'),
     el('li', {}, 'De marge combineert de meetonzekerheid van elke maat (doorgerekend via de formule) en de vormafwijking, kwadratisch opgeteld. De marge is indicatief en geen garantie.'),
+    metB ? el('li', {}, 'Methode B: maten uit een foto, geschaald met een referentie van bekende lengte. Aangenomen is dat de camera haaks op de hoop stond en de referentie even ver weg stond als de hoop. Per fotomaat is 3% marge gerekend, plus de onzekerheid van de gezette punten.') : null,
+    metC ? el('li', {}, 'Methode C: hoogte = ooghoogte + horizontale afstand × tan(hoek), met de afstand tot recht onder de top. Gerekend is met ± 1° voor de hoek (meer als de metingen meer spreiden) en de opgegeven meetfout van de afstand. Aangenomen is vlak terrein tussen meter en hoop.') : null,
+    metB || metC ? el('li', {}, 'Bij een gemeten maat vervangt de marge van de foto of de kantelsensor de vaste meetonzekerheid per maat.') : null,
     hopen.length > 1 ? el('li', {}, 'Bij het totaal zijn de marges van de hopen als onafhankelijk opgeteld.') : null,
     el('li', {}, 'De dichtheid is een indicatieve waarde. De onzekerheid in de dichtheid zit niet in de marge.'),
     el('li', {}, 'Aangenomen is dat de hoop op een vlakke ondergrond ligt.'),
@@ -144,7 +166,7 @@ export function maakCsvTekst({ project, hopen, instellingen }) {
     return [
       project.naam, h.naam, h.materiaalNaam || '', formatDatum(h.datum), h.locatie || '',
       h.gps ? { getal: h.gps.lat, decimalen: 6 } : '', h.gps ? { getal: h.gps.lon, decimalen: 6 } : '',
-      'A: vorm en maten', VORMEN[h.vorm]?.naam ?? '', matenTekst(h.vorm, h.maten),
+      methodeCode(h), VORMEN[h.vorm]?.naam ?? '', matenTekst(h.vorm, h.maten, h.matenBron),
       r.volume, r.sigma, r.dichtheid === null ? null : { getal: r.dichtheid, decimalen: 3 }, r.ton, r.sigmaTon,
       { getal: r.meetOnzekerheid, decimalen: 3 }, { getal: r.vormAfwijking * 100, decimalen: 1 }, h.notities || '',
     ];
@@ -167,7 +189,7 @@ h2{font-size:1.5rem;margin:0 0 .25rem}h3{font-size:1.1rem;margin:1.5rem 0 .5rem}
 .schatting{margin:1rem 0;padding:.7rem .9rem;border-left:6px solid #F2B705;background:#FFF3C7;font-weight:600}
 table{width:100%;border-collapse:collapse;font-size:.95rem}
 th,td{padding:.45rem .5rem;border-bottom:1px solid #CDD5D8;text-align:left;vertical-align:top}
-th{font-size:.85rem;color:#46545E}.getal{text-align:right;white-space:nowrap}.heel{white-space:nowrap}td .klein{display:block;white-space:nowrap;color:#46545E;font-size:.85rem}.rapport-hoop dl{max-width:36rem}@media print{.rapport-hoop,tr{break-inside:avoid}}
+th{font-size:.85rem;color:#46545E}.rapport-foto{margin:.75rem 0 0}.rapport-foto img{display:block;max-width:100%;height:auto;border:1px solid #CDD5D8}.rapport-foto figcaption{color:#46545E;font-size:.85rem;margin-top:.25rem}.getal{text-align:right;white-space:nowrap}.heel{white-space:nowrap}td .klein{display:block;white-space:nowrap;color:#46545E;font-size:.85rem}.rapport-hoop dl{max-width:36rem;grid-template-columns:minmax(7.5rem,38%) 1fr}@media print{.rapport-hoop,tr{break-inside:avoid}}
 tfoot td{font-weight:700;border-top:2px solid #14212B;border-bottom:0}
 .gegevens{display:grid;grid-template-columns:auto 1fr;gap:.25rem 1rem;margin:0}
 .gegevens dt{color:#46545E}.gegevens dd{margin:0;font-weight:600}
@@ -183,7 +205,7 @@ function htmlEscape(t) {
 export function maakHtmlTekst(rapportEl, titel) {
   return `<!doctype html>
 <html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
 <title>${htmlEscape(titel)}</title><style>${LOS_CSS}</style></head>
 <body>${rapportEl.outerHTML}</body></html>
 `;

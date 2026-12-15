@@ -5,8 +5,11 @@ import * as db from './db.js';
 import { el, icoon, leesTekst } from './dom.js';
 import { maakSchets, maakPictogram } from './schets.js';
 import * as rapport from './rapport.js';
+import { getalVeld, knop, tekstVeld, veldId } from './velden.js';
+import { bouwFotoScherm, fotoVoorRapport } from './foto.js';
+import { bouwKantelScherm } from './kantel.js';
 
-const APP_VERSIE = '1.0.0';
+const APP_VERSIE = '2.0.0';
 
 const $ = (id) => document.getElementById(id);
 const inhoud = $('inhoud');
@@ -24,6 +27,7 @@ const staat = {
   toastTimer: null,
   updateGevraagd: false,
   persistGevraagd: false,
+  opruimen: null, // camera, sensor en dergelijke van het huidige scherm stoppen
 };
 
 // ---------------------------------------------------------------------------
@@ -204,6 +208,8 @@ function leesRoute() {
   });
   const [soort, a, b] = delen;
   if (soort === 'project' && a) return { scherm: 'project', id: a };
+  if (soort === 'hoop' && a && b === 'foto') return { scherm: 'foto', id: a };
+  if (soort === 'hoop' && a && b === 'kantel') return { scherm: 'kantel', id: a };
   if (soort === 'hoop' && a) return { scherm: 'hoop', id: a };
   if (soort === 'materialen') return { scherm: 'materialen' };
   if (soort === 'meer') return { scherm: 'meer' };
@@ -215,6 +221,8 @@ const pad = {
   projecten: () => '#/',
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   hoop: (id) => `#/hoop/${encodeURIComponent(id)}`,
+  foto: (id) => `#/hoop/${encodeURIComponent(id)}/foto`,
+  kantel: (id) => `#/hoop/${encodeURIComponent(id)}/kantel`,
   rapport: (soort, id) => `#/rapport/${soort}/${encodeURIComponent(id)}`,
 };
 
@@ -243,12 +251,23 @@ const SCHERMEN = {
   projecten: schermProjecten,
   project: schermProject,
   hoop: schermHoop,
+  foto: schermFoto,
+  kantel: schermKantel,
   materialen: schermMaterialen,
   meer: schermMeer,
   rapport: schermRapport,
 };
 
 async function toon({ zelfdeScherm = false } = {}) {
+  if (staat.opruimen) {
+    const opruimen = staat.opruimen;
+    staat.opruimen = null;
+    try {
+      opruimen();
+    } catch (e) {
+      console.warn(e);
+    }
+  }
   await bewaarNu();
   const route = leesRoute();
   const nr = ++staat.renderNr;
@@ -259,8 +278,13 @@ async function toon({ zelfdeScherm = false } = {}) {
     console.error(e);
     deel = el('div', { class: 'vlak' }, el('strong', {}, 'Dit scherm kon niet worden geladen.'), el('p', {}, e.message));
   }
-  if (nr !== staat.renderNr) return; // inmiddels een ander scherm gekozen
+  if (nr !== staat.renderNr) {
+    // inmiddels een ander scherm gekozen
+    deel?.opruimen?.();
+    return;
+  }
   if (!deel) return; // scherm heeft zelf doorgestuurd
+  staat.opruimen = deel.opruimen || null;
   staat.route = route;
   zetTab(route.scherm);
   inhoud.replaceChildren(deel);
@@ -281,91 +305,7 @@ function terugKlik() {
 // Velden
 // ---------------------------------------------------------------------------
 
-let veldTeller = 0;
-
-function tekstVeld({ label, waarde = '', bijWijzig, hulp, meerRegels = false, type = 'text', max = 200, autocomplete = 'off' }) {
-  const id = `veld-${++veldTeller}`;
-  const invoer = meerRegels
-    ? el('textarea', { id, maxlength: String(max), rows: '4' })
-    : el('input', { id, type, maxlength: String(max), autocomplete });
-  invoer.value = waarde ?? '';
-  invoer.addEventListener('input', () => bijWijzig(invoer.value));
-  return el('label', { class: 'veld', for: id },
-    el('span', { class: 'veld-label' }, label),
-    invoer,
-    hulp ? el('div', { class: 'veld-hulp' }, hulp) : null,
-  );
-}
-
-/**
- * Getalveld met decimale komma. bijWijzig(getal|null, geldig) wordt bij elke toets aangeroepen.
- * controle(getal) mag een fouttekst teruggeven.
- */
-function getalVeld({ label, symbool, waarde, eenheid, bijWijzig, controle, hulp, dataMaat }) {
-  const id = `veld-${++veldTeller}`;
-  const foutId = `${id}-fout`;
-  const invoer = el('input', {
-    id,
-    type: 'text',
-    inputmode: 'decimal',
-    enterkeyhint: 'next',
-    autocomplete: 'off',
-    spellcheck: 'false',
-    class: 'getal-invoer',
-    'aria-describedby': foutId,
-    dataset: dataMaat ? { maat: dataMaat } : undefined,
-  });
-  invoer.value = core.formatInvoer(waarde);
-  const fout = el('div', { class: 'veld-fout', id: foutId, hidden: true });
-
-  const zetFout = (tekst) => {
-    fout.textContent = tekst || '';
-    fout.hidden = !tekst;
-    if (tekst) invoer.setAttribute('aria-invalid', 'true');
-    else invoer.removeAttribute('aria-invalid');
-  };
-
-  invoer.addEventListener('input', () => {
-    const tekst = invoer.value;
-    const getal = core.leesGetal(tekst);
-    const leeg = tekst.trim() === '';
-    let melding = null;
-    if (!leeg && getal === null) melding = 'Vul een getal in, bijvoorbeeld 2,5.';
-    else if (getal !== null && controle) melding = controle(getal);
-    zetFout(melding);
-    bijWijzig(melding ? null : getal, !melding);
-  });
-  invoer.addEventListener('blur', () => {
-    const getal = core.leesGetal(invoer.value);
-    if (getal !== null && !invoer.hasAttribute('aria-invalid')) invoer.value = core.formatInvoer(getal);
-  });
-  invoer.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    const velden = [...document.querySelectorAll('.getal-invoer')];
-    const volgende = velden[velden.indexOf(invoer) + 1];
-    if (volgende && invoer.closest('.maten') && volgende.closest('.maten')) volgende.focus();
-    else invoer.blur();
-  });
-
-  const veld = el('label', { class: 'veld', for: id },
-    el('span', { class: 'veld-label' }, symbool ? el('span', { class: 'symbool' }, symbool) : null, label),
-    el('div', { class: 'met-eenheid' }, invoer, el('span', { class: 'eenheid', 'aria-hidden': 'true' }, eenheid)),
-    fout,
-    hulp ? el('div', { class: 'veld-hulp' }, hulp) : null,
-  );
-  veld.zetFout = zetFout;
-  return veld;
-}
-
-function knop(tekst, { soort = 'secundair', icoonNaam, breed = true, bijKlik, attrs = {} } = {}) {
-  return el('button', {
-    type: 'button',
-    class: `knop knop-${soort}${breed ? ' knop-breed' : ''}`,
-    onclick: bijKlik,
-    ...attrs,
-  }, icoonNaam ? icoon(icoonNaam) : null, tekst);
-}
+// (tekstVeld, getalVeld en knop staan in velden.js)
 
 // ---------------------------------------------------------------------------
 // Scherm: projecten
@@ -528,9 +468,12 @@ async function nieuweHoop(project, hopen) {
     locatie: '',
     gps: null,
     notities: '',
-    methode: 'A',
     vorm: laatste?.vorm ?? 'kegel',
     maten: {},
+    matenBron: {},
+    maatSigma: {},
+    foto: null,
+    kantel: null,
     meetOnzekerheid: staat.instellingen.meetOnzekerheid,
     vormAfwijking: staat.instellingen.vormAfwijking,
     volgorde: hopen.reduce((m, h) => Math.max(m, h.volgorde ?? 0), 0) + 1,
@@ -558,7 +501,14 @@ async function dupliceerProject(project, hopen) {
     aangemaakt: nu(),
     gewijzigd: nu(),
   }));
-  await db.bewaarProjectMetHopen(kopie, kopieHopen);
+  const fotos = [];
+  for (const h of kopieHopen) {
+    if (!h.foto) continue;
+    const f = await db.kopieVanFoto(h.foto.fotoId);
+    if (f) fotos.push(f);
+    h.foto = f ? { ...h.foto, fotoId: f.id } : null;
+  }
+  await db.bewaarProjectMetHopen(kopie, kopieHopen, fotos);
   meld(`Project gedupliceerd als "${kopie.naam}".`);
   ga(pad.project(kopie.id));
 }
@@ -589,6 +539,8 @@ async function schermHoop({ id }) {
   }
   const project = await db.haal('projecten', hoop.projectId);
   hoop.maten = hoop.maten || {};
+  hoop.matenBron = hoop.matenBron || {};
+  hoop.maatSigma = hoop.maatSigma || {};
   zetBalk(hoop.naam, pad.project(hoop.projectId));
 
   const status = el('p', { class: 'opgeslagen', 'aria-live': 'polite' });
@@ -618,6 +570,17 @@ async function schermHoop({ id }) {
     vormUitleg.textContent = `${def.uitleg} Vul de maten in meters in; een komma of punt mag allebei.`;
     matenVelden = {};
     matenDoos.replaceChildren(...def.maten.map((m) => {
+      const bronLabel = el('div', { class: 'veld-bron', 'data-test': `bron-${m.key}` });
+      const toonBron = () => {
+        const bron = hoop.matenBron[m.key];
+        const gemeten = bron === 'foto' || bron === 'kantel';
+        bronLabel.hidden = !gemeten;
+        bronLabel.dataset.bron = gemeten ? bron : '';
+        if (gemeten) {
+          const tekst = core.bronTekst(bron, hoop.maatSigma[m.key]);
+          bronLabel.textContent = tekst.charAt(0).toUpperCase() + tekst.slice(1);
+        }
+      };
       const veld = getalVeld({
         label: m.label,
         symbool: m.symbool,
@@ -626,10 +589,18 @@ async function schermHoop({ id }) {
         dataMaat: m.key,
         bijWijzig: (getal) => {
           hoop.maten[m.key] = getal;
+          // Zelf aangepast: dan geldt weer de gewone meetonzekerheid.
+          if (hoop.matenBron[m.key]) {
+            delete hoop.matenBron[m.key];
+            delete hoop.maatSigma[m.key];
+            toonBron();
+          }
           ververs();
           opslaan();
         },
       });
+      veld.append(bronLabel);
+      toonBron();
       matenVelden[m.key] = veld;
       return veld;
     }));
@@ -645,6 +616,8 @@ async function schermHoop({ id }) {
       radio.addEventListener('change', () => {
         if (!radio.checked) return;
         hoop.maten = core.zetMatenOm(hoop.vorm, sleutel, hoop.maten);
+        hoop.matenBron = core.zetMatenOm(hoop.vorm, sleutel, hoop.matenBron, (w) => w === 'foto' || w === 'kantel');
+        hoop.maatSigma = core.zetMatenOm(hoop.vorm, sleutel, hoop.maatSigma);
         hoop.vorm = sleutel;
         for (const t of vormen.querySelectorAll('.tegel')) t.classList.toggle('gekozen', t.dataset.vorm === sleutel);
         bouwMaten();
@@ -659,7 +632,7 @@ async function schermHoop({ id }) {
   ververs();
 
   // --- materiaal en dichtheid ---
-  const materiaalId = `veld-${++veldTeller}`;
+  const materiaalId = veldId();
   const keuze = el('select', { id: materiaalId, 'data-test': 'materiaal' },
     el('option', { value: '' }, 'Kies een materiaal'),
     staat.materialen.map((m) => el('option', { value: m.id }, `${m.naam} (${core.formatGetal(m.dichtheid, 2)} t/m³)`)),
@@ -759,7 +732,7 @@ async function schermHoop({ id }) {
   });
   toonGps();
 
-  const datumId = `veld-${++veldTeller}`;
+  const datumId = veldId();
   const datum = el('input', { id: datumId, type: 'date', value: hoop.datum || '' });
   datum.addEventListener('change', () => {
     hoop.datum = /^\d{4}-\d{2}-\d{2}$/.test(datum.value) ? datum.value : '';
@@ -806,7 +779,11 @@ async function schermHoop({ id }) {
     el('div', { class: 'hoop-raster' },
       el('div', { class: 'gebied-vorm' }, el('h2', { class: 'kop' }, 'Vorm'), vormen),
       el('div', { class: 'gebied-schets' }, schetsDoos),
-      el('div', { class: 'gebied-maten' }, el('h2', { class: 'kop' }, 'Maten'), vormUitleg, matenDoos),
+      el('div', { class: 'gebied-maten' }, el('h2', { class: 'kop' }, 'Maten'), vormUitleg, matenDoos,
+        el('div', { class: 'knoppen knoppen-2 meet-knoppen' },
+          el('a', { class: 'knop knop-secundair knop-breed', href: pad.foto(hoop.id), 'data-actie': 'meten-foto' }, icoon('camera'), 'Meten met foto'),
+          el('a', { class: 'knop knop-secundair knop-breed', href: pad.kantel(hoop.id), 'data-actie': 'meten-kantel' }, icoon('hoek'), 'Hoogte meten met kantelsensor'),
+        )),
       el('div', { class: 'gebied-resultaat' }, resultaatDoos, status),
     ),
     el('h2', { class: 'kop' }, 'Materiaal'),
@@ -869,7 +846,9 @@ function vulResultaat(doos, hoop) {
   }
   for (const w of r.waarschuwingen || []) delen.push(el('p', { class: 'waarschuwing' }, w));
   delen.push(el('p', { class: 'resultaat-noot' },
-    `Schatting op basis van de gekozen vorm. Marge met ± ${core.formatInvoer(r.meetOnzekerheid)} m per maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`));
+    core.methodeCode(hoop) === 'A'
+      ? `Schatting op basis van de gekozen vorm. Marge met ± ${core.formatInvoer(r.meetOnzekerheid)} m per maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`
+      : `Schatting op basis van de gekozen vorm. Marge met de eigen marge van gemeten maten (foto of kantelsensor), ± ${core.formatInvoer(r.meetOnzekerheid)} m per zelf ingevulde maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`));
   doos.replaceChildren(...delen);
 }
 
@@ -884,7 +863,14 @@ async function dupliceerHoop(hoop) {
     aangemaakt: nu(),
     gewijzigd: nu(),
   };
-  await db.bewaar('hopen', kopie);
+  const fotoKopie = kopie.foto ? await db.kopieVanFoto(kopie.foto.fotoId) : null;
+  if (fotoKopie) {
+    kopie.foto = { ...kopie.foto, fotoId: fotoKopie.id };
+    await db.bewaarHoopMetFoto(kopie, fotoKopie);
+  } else {
+    kopie.foto = null;
+    await db.bewaar('hopen', kopie);
+  }
   meld(`Hoop gedupliceerd als "${kopie.naam}".`);
   ga(pad.hoop(kopie.id));
 }
@@ -899,9 +885,89 @@ async function verwijderHoop(hoop, project) {
   if (!ok) return;
   staat.opslaan = null;
   clearTimeout(staat.opslaanTimer);
-  await db.verwijder('hopen', hoop.id);
+  await db.verwijderHoop(hoop);
   meld('Hoop verwijderd.');
   ga(project ? pad.project(project.id) : pad.projecten(), { vervang: true });
+}
+
+// ---------------------------------------------------------------------------
+// Schermen: meten met een foto (methode B) en met de kantelsensor (methode C)
+// ---------------------------------------------------------------------------
+
+async function laadHoopVoorMeting(id) {
+  const hoop = await db.haal('hopen', id);
+  if (!hoop) {
+    ga(pad.projecten(), { vervang: true });
+    return null;
+  }
+  hoop.maten = hoop.maten || {};
+  hoop.matenBron = hoop.matenBron || {};
+  hoop.maatSigma = hoop.maatSigma || {};
+  return hoop;
+}
+
+function meetHulp(hoop, status) {
+  return {
+    bewaar: () => planOpslaan('hopen', hoop, status),
+    bevestig,
+    meld,
+    herlaad: () => toon({ zelfdeScherm: true }),
+    terug: (tekst) => {
+      if (tekst) meld(tekst);
+      const doel = pad.hoop(hoop.id);
+      if (staat.vorigeHash === doel) history.back();
+      else ga(doel, { vervang: true });
+    },
+  };
+}
+
+function meetKop(hoop) {
+  return el('p', { class: 'uitleg meet-kop' }, `${hoop.naam} · ${core.VORMEN[hoop.vorm]?.naam ?? ''}`);
+}
+
+async function schermFoto({ id }) {
+  const hoop = await laadHoopVoorMeting(id);
+  if (!hoop) return null;
+  zetBalk('Meten met foto', pad.hoop(hoop.id));
+  const status = el('p', { class: 'opgeslagen', 'aria-live': 'polite' });
+  const hulp = {
+    ...meetHulp(hoop, status),
+    bewaarMetFoto: async (record, oudeFotoId) => {
+      if (staat.opslaan?.object === hoop) {
+        staat.opslaan = null;
+        clearTimeout(staat.opslaanTimer);
+      }
+      hoop.gewijzigd = nu();
+      await db.bewaarHoopMetFoto(hoop, record, oudeFotoId);
+      vraagBlijvendeOpslagEenmaal();
+    },
+  };
+  const { element, opruimen } = await bouwFotoScherm(hoop, hulp);
+  const deel = el('div', {}, meetKop(hoop), element, status);
+  deel.opruimen = opruimen;
+  return deel;
+}
+
+async function schermKantel({ id }) {
+  const hoop = await laadHoopVoorMeting(id);
+  if (!hoop) return null;
+  zetBalk('Hoogte meten', pad.hoop(hoop.id));
+  const status = el('p', { class: 'opgeslagen', 'aria-live': 'polite' });
+  const hulp = {
+    ...meetHulp(hoop, status),
+    standaard: {
+      meetOnzekerheid: Number.isFinite(hoop.meetOnzekerheid) ? hoop.meetOnzekerheid : staat.instellingen.meetOnzekerheid,
+      ooghoogte: Number.isFinite(staat.instellingen.ooghoogte) ? staat.instellingen.ooghoogte : core.STANDAARD_INSTELLINGEN.ooghoogte,
+    },
+    onthoudOoghoogte: (g) => {
+      staat.instellingen.ooghoogte = g;
+      db.bewaarInstellingen({ ooghoogte: g }).catch(() => {});
+    },
+  };
+  const { element, opruimen } = bouwKantelScherm(hoop, hulp);
+  const deel = el('div', {}, meetKop(hoop), element, status);
+  deel.opruimen = opruimen;
+  return deel;
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,22 +1075,38 @@ async function schermMeer() {
 
   // Back-up alvast klaarzetten, zodat delen direct vanuit de tik kan (Safari eist dat).
   let backupBestand = null;
+  let backupNr = 0; // alleen de laatst gestarte voorbereiding telt
+  let backupTimer = null;
+  const fotosMee = el('input', { type: 'checkbox', id: veldId(), checked: true, 'data-test': 'backup-fotos' });
   const maakBackupKlaar = async () => {
-    const data = await db.exporteer();
+    const nr = ++backupNr;
+    const metFotos = fotosMee.checked;
+    backupBestand = null; // niet per ongeluk een oude versie delen
+    backupInfo.textContent = 'Back-up wordt klaargemaakt…';
+    const data = await db.exporteer({ metFotos });
     // Instellingen uit het geheugen: die kunnen nog niet opgeslagen zijn.
     data.instellingen = { ...data.instellingen, ...staat.instellingen };
     const backup = core.maakBackup(data, nu());
-    backupBestand = rapport.maakBestand(JSON.stringify(backup, null, 2), `hoopmeter-backup-${vandaag()}.json`, 'application/json');
-    const aantal = `${data.projecten.length} ${data.projecten.length === 1 ? 'project' : 'projecten'} en ${data.hopen.length} ${data.hopen.length === 1 ? 'hoop' : 'hopen'}`;
-    backupInfo.textContent = `De back-up bevat ${aantal}.`;
+    const tekst = JSON.stringify(backup, null, metFotos && data.fotos.length > 0 ? 0 : 2);
+    if (nr !== backupNr) return; // inmiddels opnieuw gestart (bijv. vinkje omgezet)
+    backupBestand = rapport.maakBestand(tekst, `hoopmeter-backup-${vandaag()}.json`, 'application/json');
+    const aantal = `${data.projecten.length} ${data.projecten.length === 1 ? 'project' : 'projecten'}, ${data.hopen.length} ${data.hopen.length === 1 ? 'hoop' : 'hopen'} en ${data.fotos.length} ${data.fotos.length === 1 ? 'foto' : "foto's"}`;
+    backupInfo.textContent = `De back-up bevat ${aantal} (${grootte(backupBestand.size)}).`;
   };
+  const backupNietKlaar = () => meld('De back-up wordt nog klaargemaakt. Probeer het zo opnieuw.');
+  fotosMee.addEventListener('change', () => {
+    maakBackupKlaar().catch(() => {});
+  });
   const backupInfo = el('p', { class: 'veld-hulp' });
   const backupFout = el('p', { class: 'veld-fout', role: 'alert', hidden: true });
 
   const instelling = (sleutel, waarde) => {
     staat.instellingen[sleutel] = waarde;
     planOpslaan('instellingen', staat.instellingen, status);
-    maakBackupKlaar().catch(() => {});
+    // Niet bij elke toets alle foto's opnieuw omzetten.
+    clearTimeout(backupTimer);
+    backupBestand = null;
+    backupTimer = setTimeout(() => maakBackupKlaar().catch(() => {}), 400);
   };
 
   const opslag = await db.opslagStatus();
@@ -1040,9 +1122,17 @@ async function schermMeer() {
       backupFout.textContent = t;
       backupFout.hidden = false;
     };
-    if (bestand.size > 20 * 1024 * 1024) {
-      toonFout('Dit bestand is te groot voor een Hoopmeter-back-up.');
+    if (bestand.size > 300 * 1024 * 1024) {
+      toonFout("Dit bestand is te groot voor een Hoopmeter-back-up. Maak eventueel een back-up zonder foto's.");
       return;
+    }
+    if (bestand.size > 50 * 1024 * 1024) {
+      const verder = await bevestig({
+        titel: 'Groot bestand',
+        tekst: `Deze back-up is ${grootte(bestand.size)}. Op een telefoon kan het inlezen lang duren of mislukken. Op de pc gaat het meestal wel. Doorgaan?`,
+        knop: 'Doorgaan',
+      });
+      if (!verder) return;
     }
     let json;
     try {
@@ -1056,16 +1146,23 @@ async function schermMeer() {
       toonFout(`Deze back-up kan niet worden teruggezet. ${controle.fouten.join(' ')}`);
       return;
     }
-    const { projecten, hopen } = controle.data;
+    const { projecten, hopen, fotos } = controle.data;
     const ok = await bevestig({
       titel: 'Back-up terugzetten?',
-      tekst: `De back-up bevat ${projecten.length} ${projecten.length === 1 ? 'project' : 'projecten'} en ${hopen.length} ${hopen.length === 1 ? 'hoop' : 'hopen'}. Alles wat nu op dit toestel staat, wordt vervangen. Dit kun je niet ongedaan maken.`,
+      tekst: `De back-up bevat ${projecten.length} ${projecten.length === 1 ? 'project' : 'projecten'}, ${hopen.length} ${hopen.length === 1 ? 'hoop' : 'hopen'} en ${fotos.length} ${fotos.length === 1 ? 'foto' : "foto's"}. Alles wat nu op dit toestel staat, wordt vervangen. Dit kun je niet ongedaan maken.${controle.waarschuwingen.length ? ` Let op: ${controle.waarschuwingen.join(' ')}` : ''}`,
       knop: 'Vervangen',
       gevaar: true,
     });
     if (!ok) return;
     staat.opslaan = null;
-    await db.vervangAlles(controle.data);
+    try {
+      await db.vervangAlles(controle.data);
+    } catch (e) {
+      toonFout(e && e.name === 'QuotaExceededError'
+        ? 'Er is niet genoeg opslagruimte op dit toestel voor deze back-up. Er is niets gewijzigd.'
+        : `Terugzetten is mislukt; er is niets gewijzigd. ${e && e.message ? e.message : ''}`);
+      return;
+    }
     await laadBasis();
     meld('Back-up teruggezet.');
     await toon({ zelfdeScherm: true });
@@ -1098,7 +1195,10 @@ async function schermMeer() {
   const deelBackup = knop('Back-up delen', {
     icoonNaam: 'delen',
     bijKlik: async () => {
-      if (!backupBestand) return;
+      if (!backupBestand) {
+        backupNietKlaar();
+        return;
+      }
       const uitkomst = await rapport.deel([backupBestand], { titel: 'Hoopmeter-back-up', tekst: 'Back-up van Hoopmeter' });
       if (uitkomst === 'gedownload') meld('Back-up gedownload.');
     },
@@ -1129,13 +1229,17 @@ async function schermMeer() {
 
     el('h2', { class: 'kop' }, 'Back-up'),
     el('p', { class: 'uitleg' }, 'Je gegevens staan alleen op dit toestel. Maak regelmatig een back-up en bewaar die op een veilige plek, bijvoorbeeld in Bestanden of op je pc.'),
+    el('label', { class: 'vinkje', for: fotosMee.id }, fotosMee, el('span', {}, "Foto's meenemen (het bestand wordt dan groter)")),
     el('div', { class: 'knoppen' },
       knop('Back-up downloaden', {
         soort: 'primair',
         icoonNaam: 'download',
         attrs: { 'data-actie': 'backup-downloaden' },
         bijKlik: () => {
-          if (!backupBestand) return;
+          if (!backupBestand) {
+            backupNietKlaar();
+            return;
+          }
           rapport.download(backupBestand);
           meld('Back-up gedownload.');
         },
@@ -1213,7 +1317,12 @@ async function schermRapport({ soort, id }) {
 
   const gemaakt = new Date();
   const perHoop = soort === 'hoop';
-  const artikel = rapport.maakRapport({ project, hopen, instellingen: staat.instellingen, gemaakt, perHoop });
+  const fotos = {};
+  for (const h of hopen) {
+    const f = await fotoVoorRapport(h);
+    if (f) fotos[h.id] = f;
+  }
+  const artikel = rapport.maakRapport({ project, hopen, instellingen: staat.instellingen, gemaakt, perHoop, fotos });
   const basisnaam = perHoop ? `${project.naam} ${hopen[0].naam}` : project.naam;
   const titel = perHoop ? `Rapport ${hopen[0].naam}` : `Rapport ${project.naam}`;
   const csv = rapport.maakBestand(

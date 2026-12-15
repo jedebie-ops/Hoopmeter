@@ -17,6 +17,7 @@ export const STANDAARD_MATERIALEN = Object.freeze([
 export const STANDAARD_INSTELLINGEN = Object.freeze({
   meetOnzekerheid: 0.1, // m, per gemeten maat
   vormAfwijking: 0.1, // fractie van het volume
+  ooghoogte: 1.5, // m, voor de kantelsensor (methode C)
 });
 
 /**
@@ -212,10 +213,10 @@ const MAAT_BETEKENIS = {
   bunker: { Lo: 'lengte-onder', Bo: 'breedte-onder', Lb: 'lengte-boven', Bb: 'breedte-boven', h: 'hoogte' },
 };
 
-export function zetMatenOm(vanVorm, naarVorm, maten) {
+export function zetMatenOm(vanVorm, naarVorm, maten, geldig = (w) => typeof w === 'number') {
   const waarden = {};
   for (const [key, betekenis] of Object.entries(MAAT_BETEKENIS[vanVorm] || {})) {
-    if (typeof maten[key] === 'number') waarden[betekenis] = maten[key];
+    if (maten && geldig(maten[key])) waarden[betekenis] = maten[key];
   }
   const nieuw = {};
   for (const [key, betekenis] of Object.entries(MAAT_BETEKENIS[naarVorm] || {})) {
@@ -227,16 +228,21 @@ export function zetMatenOm(vanVorm, naarVorm, maten) {
 /**
  * Berekent volume en marge voor methode A.
  * sigmaMeet: meetonzekerheid per maat via afgeleiden; sigmaVorm: vormafwijking × V.
- * Beide kwadratisch opgeteld.
+ * Beide kwadratisch opgeteld. `maatSigma` geeft per maat een eigen onzekerheid
+ * (uit een foto of de kantelsensor); die vervangt dan de gewone meetonzekerheid.
  */
-export function berekenVolume(vorm, maten, { meetOnzekerheid, vormAfwijking } = STANDAARD_INSTELLINGEN) {
+export function berekenVolume(vorm, maten, { meetOnzekerheid, vormAfwijking, maatSigma } = STANDAARD_INSTELLINGEN) {
   const controle = controleerMaten(vorm, maten);
   if (!controle.ok) return { ...controle, volume: null, sigma: null, sigmaMeet: null, sigmaVorm: null };
   const { volume, afgeleiden } = volumeMetAfgeleiden(vorm, maten);
   const s = Number.isFinite(meetOnzekerheid) && meetOnzekerheid >= 0 ? meetOnzekerheid : 0;
   const f = Number.isFinite(vormAfwijking) && vormAfwijking >= 0 ? vormAfwijking : 0;
   let som = 0;
-  for (const key of Object.keys(afgeleiden)) som += (afgeleiden[key] * s) ** 2;
+  for (const key of Object.keys(afgeleiden)) {
+    const eigen = maatSigma ? maatSigma[key] : undefined;
+    const sKey = typeof eigen === 'number' && Number.isFinite(eigen) && eigen >= 0 ? eigen : s;
+    som += (afgeleiden[key] * sKey) ** 2;
+  }
   const sigmaMeet = Math.sqrt(som);
   const sigmaVorm = f * volume;
   const sigma = Math.sqrt(sigmaMeet ** 2 + sigmaVorm ** 2);
@@ -252,7 +258,7 @@ export function berekenHoop(hoop, standaard = STANDAARD_INSTELLINGEN) {
     meetOnzekerheid: getalOf(hoop.meetOnzekerheid, standaard.meetOnzekerheid),
     vormAfwijking: getalOf(hoop.vormAfwijking, standaard.vormAfwijking),
   };
-  const r = berekenVolume(hoop.vorm, hoop.maten || {}, opties);
+  const r = berekenVolume(hoop.vorm, hoop.maten || {}, { ...opties, maatSigma: gemetenSigma(hoop) });
   const rho = Number.isFinite(hoop.dichtheid) && hoop.dichtheid > 0 ? hoop.dichtheid : null;
   const ton = r.volume !== null && rho !== null ? r.volume * rho : null;
   const sigmaTon = r.sigma !== null && rho !== null ? r.sigma * rho : null;
@@ -285,8 +291,256 @@ export function totaalHopen(resultaten) {
   return { geteld, volume, sigma: Math.sqrt(varV), ton, sigmaTon: Math.sqrt(varT), zonderTon };
 }
 
+/** Eigen onzekerheid alleen voor maten die echt uit een foto of de kantelsensor komen. */
+function gemetenSigma(hoop) {
+  const uit = {};
+  const bron = hoop.matenBron || {};
+  const sigma = hoop.maatSigma || {};
+  for (const key of Object.keys(bron)) {
+    if ((bron[key] === 'foto' || bron[key] === 'kantel') && typeof sigma[key] === 'number') uit[key] = sigma[key];
+  }
+  return uit;
+}
+
 function getalOf(waarde, standaard) {
   return typeof waarde === 'number' && Number.isFinite(waarde) && waarde >= 0 ? waarde : standaard;
+}
+
+// ---------------------------------------------------------------------------
+// Fase 2: meten met de telefoon (methode B: foto, methode C: kantelsensor)
+// ---------------------------------------------------------------------------
+
+/** Waar een maat vandaan komt. */
+export const BRONNEN = Object.freeze(['hand', 'foto', 'kantel']);
+
+/** Vaste onzekerheid per fotomaat (perspectief, lensvervorming): 3%. */
+export const FOTO_FOUT = 0.03;
+/** Onzekerheid van de kantelsensor in graden. */
+export const HOEK_ONZEKERHEID = 1;
+/** Zo precies zet een vinger een punt, in schermpixels. */
+export const KLIK_SCHERMPIXELS = 3;
+/** Namen van de punten op een foto. */
+export const FOTO_PUNTEN = Object.freeze(['refA', 'refB', 'basisA', 'basisB', 'top', 'bovenA', 'bovenB']);
+
+const RAD = Math.PI / 180;
+
+/** De maat van een vorm met een bepaalde betekenis, bijv. de hoogte: 'h' of 'H'. */
+export function sleutelVoor(vorm, betekenis) {
+  for (const [key, b] of Object.entries(MAAT_BETEKENIS[vorm] || {})) if (b === betekenis) return key;
+  return null;
+}
+
+export function hoogteSleutel(vorm) {
+  return sleutelVoor(vorm, 'hoogte');
+}
+
+/** Welke maat de voetlijn op de foto kan zijn: breedte en/of lengte onder. */
+export function fotoBasisKeuzes(vorm) {
+  const def = VORMEN[vorm];
+  if (!def) return [];
+  return def.maten
+    .filter((m) => ['breedte-onder', 'lengte-onder'].includes(MAAT_BETEKENIS[vorm][m.key]))
+    .map((m) => ({ key: m.key, label: m.label }));
+}
+
+/** De bijbehorende maat boven (alleen bij een vlakke top), of null. */
+export function fotoBovenSleutel(vorm, basisKey) {
+  const b = (MAAT_BETEKENIS[vorm] || {})[basisKey];
+  if (b === 'breedte-onder') return sleutelVoor(vorm, 'breedte-boven');
+  if (b === 'lengte-onder') return sleutelVoor(vorm, 'lengte-boven');
+  return null;
+}
+
+function isPunt(p) {
+  return !!p && Number.isFinite(p.x) && Number.isFinite(p.y);
+}
+
+/** Afstand tussen twee punten {x, y}. */
+export function afstand(p, q) {
+  return Math.hypot(q.x - p.x, q.y - p.y);
+}
+
+/** Loodrechte afstand van punt p tot de lijn door a en b. */
+export function afstandTotLijn(p, a, b) {
+  const l = afstand(a, b);
+  if (l === 0) return afstand(p, a);
+  return Math.abs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / l;
+}
+
+function klik(p) {
+  return Number.isFinite(p.s) && p.s >= 0 ? p.s : 0;
+}
+
+/**
+ * Methode B: maten uit een foto met een referentie van bekende lengte.
+ * punten: { refA, refB, basisA, basisB, top, bovenA, bovenB }, elk { x, y, s }
+ * in fotopixels; s = onzekerheid van de klikpositie (fotopixels).
+ * Geeft { schaal (m per pixel), basis, hoogte, boven, fouten }, waarbij elke
+ * maat { waarde, sigma } is of null. Marge per maat: 3% plus de klikonzekerheid
+ * van de maat zelf en van de referentie, kwadratisch opgeteld.
+ */
+export function fotoMeting({ punten = {}, refLengte } = {}) {
+  const fouten = [];
+  const p = punten || {};
+  const uit = { schaal: null, basis: null, hoogte: null, boven: null, fouten };
+  if (!isPunt(p.refA) || !isPunt(p.refB)) return uit;
+  if (!(typeof refLengte === 'number' && Number.isFinite(refLengte) && refLengte > 0)) {
+    fouten.push('Vul de lengte van de referentie in.');
+    return uit;
+  }
+  const pRef = afstand(p.refA, p.refB);
+  if (pRef < 10) {
+    fouten.push('De referentie is te kort op de foto. Zet de punten verder uit elkaar of zoom in.');
+    return uit;
+  }
+  const schaal = refLengte / pRef;
+  const relRef = Math.hypot(klik(p.refA), klik(p.refB)) / pRef;
+  const maat = (pixels, sigmaPixels) => {
+    if (!(pixels > 0)) return null;
+    const waarde = pixels * schaal;
+    const rel = Math.sqrt(FOTO_FOUT ** 2 + (sigmaPixels / pixels) ** 2 + relRef ** 2);
+    return { waarde, sigma: waarde * rel, pixels };
+  };
+  uit.schaal = schaal;
+  if (isPunt(p.basisA) && isPunt(p.basisB)) {
+    uit.basis = maat(afstand(p.basisA, p.basisB), Math.hypot(klik(p.basisA), klik(p.basisB)));
+    if (isPunt(p.top)) {
+      const h = afstandTotLijn(p.top, p.basisA, p.basisB);
+      uit.hoogte = maat(h, Math.hypot(klik(p.top), Math.max(klik(p.basisA), klik(p.basisB))));
+    }
+  }
+  if (isPunt(p.bovenA) && isPunt(p.bovenB)) {
+    uit.boven = maat(afstand(p.bovenA, p.bovenB), Math.hypot(klik(p.bovenA), klik(p.bovenB)));
+  }
+  return uit;
+}
+
+/**
+ * Hoek van een kijkrichting met het horizontale vlak (graden, omhoog positief),
+ * uit de oriëntatie van het toestel (beta en gamma in graden).
+ * De draaiingen volgen de norm: Z-X'-Y''. De hoogtecomponent van een richting
+ * (x, y, z) op het toestel is dan −cos β·sin γ·x + sin β·y + cos β·cos γ·z.
+ * richting 'camera': camera achterop, kijkt van het scherm af (0, 0, −1).
+ * richting 'rand': langs de bovenrand van het scherm zoals de gebruiker het ziet.
+ * Die hangt af van de schermstand (schermHoek in graden, tegen de klok in, zoals
+ * screen.orientation.angle): 0 → (0, 1, 0), 90 → (1, 0, 0), 180 → (0, −1, 0),
+ * 270 (of −90) → (−1, 0, 0).
+ */
+export function hoekKijkrichting(beta, gamma, richting = 'camera', schermHoek = 0) {
+  if (!Number.isFinite(beta)) return null;
+  const b = beta * RAD;
+  let z;
+  if (richting === 'rand') {
+    const stand = ((Math.round((Number.isFinite(schermHoek) ? schermHoek : 0) / 90) * 90) % 360 + 360) % 360;
+    if (stand === 0) z = Math.sin(b);
+    else if (stand === 180) z = -Math.sin(b);
+    else {
+      if (!Number.isFinite(gamma)) return null;
+      const x = -Math.cos(b) * Math.sin(gamma * RAD); // hoogtecomponent van (1, 0, 0)
+      z = stand === 90 ? x : -x;
+    }
+  } else {
+    if (!Number.isFinite(gamma)) return null;
+    z = -Math.cos(b) * Math.cos(gamma * RAD);
+  }
+  return Math.asin(Math.max(-1, Math.min(1, z))) / RAD;
+}
+
+/** Gemiddelde, spreiding (standaardafwijking) en standaardfout van een reeks hoeken. */
+export function statistiek(waarden) {
+  const lijst = (waarden || []).filter((w) => Number.isFinite(w));
+  const n = lijst.length;
+  if (n === 0) return { aantal: 0, gemiddeld: null, spreiding: null, standaardfout: null };
+  const gemiddeld = lijst.reduce((a, b) => a + b, 0) / n;
+  if (n === 1) return { aantal: 1, gemiddeld, spreiding: 0, standaardfout: null };
+  const spreiding = Math.sqrt(lijst.reduce((a, w) => a + (w - gemiddeld) ** 2, 0) / (n - 1));
+  return { aantal: n, gemiddeld, spreiding, standaardfout: spreiding / Math.sqrt(n) };
+}
+
+/** H = ooghoogte + D · tan(θ). */
+export function hoogteUitHoek(hoek, afstandHorizontaal, ooghoogte) {
+  return ooghoogte + afstandHorizontaal * Math.tan(hoek * RAD);
+}
+
+/**
+ * Extra horizontale afstand van de voet van de hoop tot het punt recht onder
+ * de top (of de rand van een vlakke top), uit de maten die al bekend zijn.
+ * Geeft { waarde, uitleg } of null.
+ */
+export function extraAfstandSuggestie(vorm, maten) {
+  const m = maten || {};
+  const getal = (w) => typeof w === 'number' && Number.isFinite(w) && w > 0;
+  if (vorm === 'kegel' && getal(m.d)) return { waarde: m.d / 2, uitleg: 'halve diameter onder' };
+  if (vorm === 'rug' && getal(m.B)) return { waarde: m.B / 2, uitleg: 'halve breedte onder' };
+  if (vorm === 'afgeknotte-kegel' && getal(m.D)) {
+    const boven = typeof m.d === 'number' && m.d >= 0 && m.d < m.D ? m.d : 0;
+    return { waarde: (m.D - boven) / 2, uitleg: boven > 0 ? '(diameter onder − diameter boven) / 2' : 'halve diameter onder' };
+  }
+  if (vorm === 'bunker' && getal(m.Bo)) {
+    const boven = typeof m.Bb === 'number' && m.Bb >= 0 && m.Bb < m.Bo ? m.Bb : 0;
+    return { waarde: (m.Bo - boven) / 2, uitleg: '(breedte onder − breedte boven) / 2, als je bij de lange zijde staat' };
+  }
+  return null;
+}
+
+/**
+ * Methode C: hoogte uit meerdere hoekmetingen.
+ * invoer: { hoeken: [graden], afstand (tot de voet), extra (voet → onder de top),
+ *           sigmaAfstand, ooghoogte }
+ * Marge: σH² = (D/cos²θ · σθ)² + (tan θ · σD)², met σθ = max(1°, standaardfout).
+ */
+export function kantelHoogte({ hoeken, afstand: d, extra = 0, sigmaAfstand = 0, ooghoogte } = {}) {
+  const fouten = [];
+  const waarschuwingen = [];
+  const st = statistiek(hoeken);
+  const getal = (w) => typeof w === 'number' && Number.isFinite(w);
+  if (!getal(d) || d <= 0) fouten.push('Vul de afstand tot de voet van de hoop in.');
+  if (!getal(extra) || extra < 0) fouten.push('De extra afstand kan niet negatief zijn.');
+  if (!getal(ooghoogte) || ooghoogte < 0 || ooghoogte > 3) fouten.push('Vul een ooghoogte tussen 0 en 3 m in.');
+  if (st.aantal === 0) fouten.push('Doe minstens één meting.');
+  const uit = { ...st, D: null, hoogte: null, sigma: null, sigmaHoek: null, fouten, waarschuwingen };
+  if (fouten.length > 0) return uit;
+  const D = d + extra;
+  const theta = st.gemiddeld;
+  if (theta >= 80) {
+    fouten.push('De hoek is te steil. Ga verder van de hoop af staan.');
+    return uit;
+  }
+  const hoogte = hoogteUitHoek(theta, D, ooghoogte);
+  if (!(hoogte > 0)) {
+    fouten.push('De berekende hoogte is 0 of minder. Richt je op de top?');
+    return uit;
+  }
+  const sigmaHoek = Math.max(HOEK_ONZEKERHEID, st.standaardfout ?? 0);
+  const cos = Math.cos(theta * RAD);
+  const sD = getal(sigmaAfstand) && sigmaAfstand >= 0 ? sigmaAfstand : 0;
+  const sigma = Math.hypot((D / (cos * cos)) * sigmaHoek * RAD, Math.tan(theta * RAD) * sD);
+  if (st.aantal >= 2 && st.spreiding > 2) waarschuwingen.push('De metingen lopen ver uiteen. Meet nog eens en houd de telefoon stil.');
+  if (theta > 60) waarschuwingen.push('De hoek is steil. Ga verder weg staan voor een betrouwbaarder uitkomst.');
+  return { ...uit, D, hoogte, sigma, sigmaHoek };
+}
+
+/** Welke methoden een hoop gebruikt: 'A', 'A+B', 'A+C' of 'A+B+C'. */
+export function methodeCode(hoop) {
+  const bron = (hoop && hoop.matenBron) || {};
+  const keys = (VORMEN[hoop && hoop.vorm] || { maten: [] }).maten.map((m) => m.key);
+  const bronnen = new Set(keys.map((k) => bron[k]));
+  return ['A', bronnen.has('foto') ? 'B' : null, bronnen.has('kantel') ? 'C' : null].filter(Boolean).join('+');
+}
+
+/** Uitgeschreven methode voor het rapport. */
+export function methodeTekst(hoop) {
+  const code = methodeCode(hoop);
+  const delen = ['A: vorm en maten'];
+  if (code.includes('B')) delen.push('B: maten uit een foto met referentie');
+  if (code.includes('C')) delen.push('C: hoogte met de kantelsensor');
+  return delen.join('; ');
+}
+
+/** "uit foto, ± 0,33 m" */
+export function bronTekst(bron, sigma) {
+  const naam = bron === 'foto' ? 'uit foto' : bron === 'kantel' ? 'uit kantelsensor' : 'zelf ingevuld';
+  return Number.isFinite(sigma) && bron !== 'hand' ? `${naam}, ± ${formatGetal(sigma, 2)} m` : naam;
 }
 
 // ---------------------------------------------------------------------------
@@ -421,14 +675,16 @@ export function veiligeBestandsnaam(naam, standaard = 'hoopmeter') {
   return t || standaard;
 }
 
-/** Korte beschrijving van de maten: "d 10,00 m, h 3,00 m". */
-export function matenTekst(vorm, maten) {
+/** Korte beschrijving van de maten: "d 10,00 m, h 3,00 m (foto)". */
+export function matenTekst(vorm, maten, bronnen = null) {
   const def = VORMEN[vorm];
   if (!def) return '';
   return def.maten
     .map((m) => {
       const w = maten ? maten[m.key] : null;
-      return `${m.symbool} ${typeof w === 'number' ? formatGetal(w, 2) : '?'} m`;
+      const bron = bronnen ? bronnen[m.key] : null;
+      const extra = bron === 'foto' ? ' (foto)' : bron === 'kantel' ? ' (kantelsensor)' : '';
+      return `${m.symbool} ${typeof w === 'number' ? formatGetal(w, 2) : '?'} m${extra}`;
     })
     .join(', ');
 }
@@ -437,20 +693,26 @@ export function matenTekst(vorm, maten) {
 // Back-up controleren
 // ---------------------------------------------------------------------------
 
-export const BACKUP_FORMAAT = 1;
-const MAX = { projecten: 2000, hopen: 50000, materialen: 500, naam: 200, tekst: 5000, id: 100 };
+export const BACKUP_FORMAAT = 2;
+const MAX = {
+  projecten: 2000, hopen: 50000, materialen: 500, naam: 200, tekst: 5000, id: 100,
+  fotos: 5000, fotoTekens: 20_000_000, fotoPixels: 8192, hoeken: 50,
+};
+const FOTO_TYPES = ['image/jpeg', 'image/png'];
 
 /**
  * Controleert een ingelezen back-up en geeft een schone kopie terug met alleen
- * bekende velden. Geeft { ok, fouten: [tekst], data }.
+ * bekende velden. Leest formaat 1 (fase 1) en 2 (met foto's en metingen).
+ * Geeft { ok, fouten: [tekst], waarschuwingen: [tekst], data }.
  */
 export function controleerBackup(invoer) {
   const fouten = [];
-  const nee = (tekst) => ({ ok: false, fouten: [tekst], data: null });
+  const waarschuwingen = [];
+  const nee = (tekst) => ({ ok: false, fouten: [tekst], waarschuwingen, data: null });
   if (!invoer || typeof invoer !== 'object' || Array.isArray(invoer)) return nee('Dit is geen Hoopmeter-back-up.');
   if (invoer.app !== 'hoopmeter') return nee('Dit is geen Hoopmeter-back-up.');
-  if (invoer.formaat !== BACKUP_FORMAAT) {
-    return nee(`Deze back-up heeft formaat ${String(invoer.formaat).slice(0, 10)}; deze versie van de app leest formaat ${BACKUP_FORMAAT}.`);
+  if (invoer.formaat !== 1 && invoer.formaat !== 2) {
+    return nee(`Deze back-up heeft formaat ${String(invoer.formaat).slice(0, 10)}; deze versie van de app leest formaat 1 en ${BACKUP_FORMAAT}.`);
   }
   for (const lijst of ['projecten', 'hopen', 'materialen']) {
     if (!Array.isArray(invoer[lijst])) return nee(`Het onderdeel "${lijst}" ontbreekt of is ongeldig.`);
@@ -461,6 +723,33 @@ export function controleerBackup(invoer) {
   const id = (w) => (typeof w === 'string' && w.length > 0 && w.length <= MAX.id ? w : null);
   const getal = (w) => (typeof w === 'number' && Number.isFinite(w) ? w : null);
   const datum = (w) => (typeof w === 'string' && /^\d{4}-\d{2}-\d{2}/.test(w) ? w.slice(0, 30) : '');
+  const obj = (w) => (w && typeof w === 'object' && !Array.isArray(w) ? w : null);
+
+  // Foto's (alleen in formaat 2). Een ongeldige foto wordt overgeslagen.
+  const fotos = [];
+  const fotoMaten = new Map();
+  const fotoLijst = invoer.formaat === 2 && Array.isArray(invoer.fotos) ? invoer.fotos : [];
+  if (fotoLijst.length > MAX.fotos) return nee("Te veel foto's in de back-up.");
+  let fotosOvergeslagen = 0;
+  for (const f of fotoLijst) {
+    const fid = id(f && f.id);
+    const breedte = getal(f && f.breedte);
+    const hoogte = getal(f && f.hoogte);
+    const data = f && f.data;
+    const geldig = fid && !fotoMaten.has(fid) && FOTO_TYPES.includes(f.type)
+      && Number.isInteger(breedte) && breedte > 0 && breedte <= MAX.fotoPixels
+      && Number.isInteger(hoogte) && hoogte > 0 && hoogte <= MAX.fotoPixels
+      && typeof data === 'string' && data.length > 0 && data.length <= MAX.fotoTekens && data.length % 4 === 0
+      && /^[A-Za-z0-9+/]+={0,2}$/.test(data);
+    if (!geldig) {
+      fotosOvergeslagen += 1;
+      continue;
+    }
+    fotoMaten.set(fid, { breedte, hoogte });
+    fotos.push({ id: fid, type: f.type, breedte, hoogte, data });
+  }
+  if (fotosOvergeslagen > 0) waarschuwingen.push(`${fotosOvergeslagen} foto('s) waren ongeldig en zijn overgeslagen.`);
+  const gebruikteFotos = new Set();
 
   const projecten = [];
   const projectIds = new Set();
@@ -499,6 +788,59 @@ export function controleerBackup(invoer) {
     for (const m of VORMEN[vorm].maten) {
       maten[m.key] = h.maten && typeof h.maten === 'object' ? getal(h.maten[m.key]) : null;
     }
+    const keys = VORMEN[vorm].maten.map((m) => m.key);
+    const matenBron = {};
+    const maatSigma = {};
+    const bronIn = obj(h.matenBron) || {};
+    const sigmaIn = obj(h.maatSigma) || {};
+    for (const key of keys) {
+      if (BRONNEN.includes(bronIn[key]) && bronIn[key] !== 'hand') {
+        const sg = binnen(nietNegatief(getal(sigmaIn[key])), 1000);
+        if (sg !== null) {
+          matenBron[key] = bronIn[key];
+          maatSigma[key] = sg;
+        }
+      }
+    }
+    let foto = null;
+    const fIn = obj(h.foto);
+    if (fIn && fotoMaten.has(fIn.fotoId) && !gebruikteFotos.has(fIn.fotoId)) {
+      const afm = fotoMaten.get(fIn.fotoId);
+      const punten = {};
+      const pIn = obj(fIn.punten) || {};
+      for (const naam of FOTO_PUNTEN) {
+        const pt = obj(pIn[naam]);
+        if (!pt) continue;
+        const x = getal(pt.x);
+        const y = getal(pt.y);
+        const ps = binnen(nietNegatief(getal(pt.s)), 1000);
+        if (x !== null && y !== null && x >= 0 && y >= 0 && x <= afm.breedte && y <= afm.hoogte) punten[naam] = { x, y, s: ps ?? 0 };
+      }
+      const keuzes = fotoBasisKeuzes(vorm).map((k) => k.key);
+      gebruikteFotos.add(fIn.fotoId);
+      foto = {
+        fotoId: fIn.fotoId,
+        basisMaat: keuzes.includes(fIn.basisMaat) ? fIn.basisMaat : (keuzes[0] || null),
+        refLengte: binnen(positief(getal(fIn.refLengte)), 1000),
+        punten,
+      };
+    } else if (fIn && fIn.fotoId !== undefined && fIn.fotoId !== null) {
+      waarschuwingen.push(`Bij hoop ${i + 1} ontbrak de foto; de gezette punten zijn weggelaten.`);
+    }
+    let kantel = null;
+    const kIn = obj(h.kantel);
+    if (kIn) {
+      const hoeken = (Array.isArray(kIn.hoeken) ? kIn.hoeken : [])
+        .slice(0, MAX.hoeken).map(getal).filter((w) => w !== null && Math.abs(w) < 90);
+      kantel = {
+        afstand: binnen(positief(getal(kIn.afstand)), 1000),
+        extra: binnen(nietNegatief(getal(kIn.extra)), 1000),
+        sigmaAfstand: binnen(nietNegatief(getal(kIn.sigmaAfstand)), 100),
+        ooghoogte: binnen(nietNegatief(getal(kIn.ooghoogte)), 3),
+        richting: kIn.richting === 'rand' ? 'rand' : 'camera',
+        hoeken,
+      };
+    }
     let gps = null;
     if (h.gps && typeof h.gps === 'object') {
       const lat = getal(h.gps.lat);
@@ -518,9 +860,12 @@ export function controleerBackup(invoer) {
       locatie: tekst(h.locatie, MAX.naam),
       gps,
       notities: tekst(h.notities, MAX.tekst),
-      methode: 'A',
       vorm,
       maten,
+      matenBron,
+      maatSigma,
+      foto,
+      kantel,
       meetOnzekerheid: binnen(nietNegatief(getal(h.meetOnzekerheid)), 10),
       vormAfwijking: binnen(nietNegatief(getal(h.vormAfwijking)), 1),
       volgorde: getal(h.volgorde) ?? i,
@@ -546,10 +891,13 @@ export function controleerBackup(invoer) {
   const instellingen = {
     meetOnzekerheid: binnen(nietNegatief(getal(inst.meetOnzekerheid)), 10) ?? STANDAARD_INSTELLINGEN.meetOnzekerheid,
     vormAfwijking: binnen(nietNegatief(getal(inst.vormAfwijking)), 1) ?? STANDAARD_INSTELLINGEN.vormAfwijking,
+    ooghoogte: binnen(nietNegatief(getal(inst.ooghoogte)), 3) ?? STANDAARD_INSTELLINGEN.ooghoogte,
   };
 
-  if (fouten.length > 0) return { ok: false, fouten: fouten.slice(0, 10), data: null };
-  return { ok: true, fouten: [], data: { projecten, hopen, materialen, instellingen } };
+  if (fouten.length > 0) return { ok: false, fouten: fouten.slice(0, 10), waarschuwingen, data: null };
+  // Alleen foto's bewaren die bij een hoop horen.
+  const nodig = fotos.filter((f) => gebruikteFotos.has(f.id));
+  return { ok: true, fouten: [], waarschuwingen, data: { projecten, hopen, materialen, instellingen, fotos: nodig } };
 }
 
 function positief(w) {
@@ -563,8 +911,11 @@ function binnen(w, max) {
   return w !== null && w <= max ? w : null;
 }
 
-/** Maakt het back-upbestand (object) van alle gegevens. */
-export function maakBackup({ projecten, hopen, materialen, instellingen }, gemaakt) {
+/**
+ * Maakt het back-upbestand (object) van alle gegevens.
+ * fotos: [{ id, type, breedte, hoogte, data (base64) }]; leeg als de foto's niet meegaan.
+ */
+export function maakBackup({ projecten, hopen, materialen, instellingen, fotos = [] }, gemaakt) {
   return {
     app: 'hoopmeter',
     formaat: BACKUP_FORMAAT,
@@ -575,7 +926,9 @@ export function maakBackup({ projecten, hopen, materialen, instellingen }, gemaa
     instellingen: {
       meetOnzekerheid: instellingen.meetOnzekerheid,
       vormAfwijking: instellingen.vormAfwijking,
+      ooghoogte: instellingen.ooghoogte ?? STANDAARD_INSTELLINGEN.ooghoogte,
     },
+    fotos,
   };
 }
 

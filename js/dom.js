@@ -43,6 +43,14 @@ const PADEN = {
   pijl: ['M9 6l6 6-6 6'],
   installeren: ['M12 3v11', 'M8 10l4 4 4-4', 'M4 17v3h16v-3'],
   schild: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z', 'M8.5 12l2.5 2.5 4.5-5'],
+  camera: ['M4 8h3l2-3h6l2 3h3v11H4z', 'M12 9.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7z'],
+  foto: ['M4 5h16v14H4z', 'M4 16l5-5 4 4 3-3 4 4', 'M15 7.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3z'],
+  hoek: ['M4 20h16', 'M4 20L18 6', 'M11 20a7 7 0 0 0-2.1-5'],
+  ongedaan: ['M9 5L4 10l5 5', 'M4 10h10a5 5 0 0 1 0 10h-3'],
+  min: ['M5 12h14'],
+  passend: ['M4 9V4h5', 'M15 4h5v5', 'M20 15v5h-5', 'M9 20H4v-5'],
+  kruis: ['M6 6l12 12', 'M18 6L6 18'],
+  stop: ['M7 7h10v10H7z'],
 };
 
 /** Lijnpictogram (24 x 24) dat de tekstkleur volgt. */

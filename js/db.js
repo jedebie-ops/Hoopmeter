@@ -1,12 +1,14 @@
 // Hoopmeter – opslag op het toestel met IndexedDB.
 // Werkt IndexedDB niet (bijv. in een privévenster), dan valt de app terug op
 // opslag in het geheugen en meldt dat de gegevens niet bewaard blijven.
+// Foto's staan in een eigen onderdeel "fotos" als ArrayBuffer (dat werkt ook in
+// oudere Safari-versies, waar Blobs in IndexedDB niet altijd goed gingen).
 
 import { STANDAARD_MATERIALEN, STANDAARD_INSTELLINGEN } from './core.js';
 
 const NAAM = 'hoopmeter';
-const VERSIE = 1;
-export const STORES = ['projecten', 'hopen', 'materialen', 'instellingen'];
+const VERSIE = 2; // 1: fase 1; 2: met foto's
+export const STORES = ['projecten', 'hopen', 'materialen', 'instellingen', 'fotos'];
 const SLEUTEL_INSTELLINGEN = 'algemeen';
 
 let dbBelofte = null;
@@ -69,6 +71,7 @@ function openDb() {
           ...STANDAARD_INSTELLINGEN,
         });
       }
+      if (!db.objectStoreNames.contains('fotos')) db.createObjectStore('fotos', { keyPath: 'id' });
     };
     verzoek.onsuccess = () => {
       const db = verzoek.result;
@@ -95,6 +98,7 @@ export async function start() {
       hopen: new Map(),
       materialen: new Map(STANDAARD_MATERIALEN.map((m, i) => [m.id, { ...m, volgorde: i }])),
       instellingen: new Map([[SLEUTEL_INSTELLINGEN, { sleutel: SLEUTEL_INSTELLINGEN, ...STANDAARD_INSTELLINGEN }]]),
+      fotos: new Map(),
     };
     return { blijvend: false, reden: e.message };
   }
@@ -102,7 +106,10 @@ export async function start() {
 
 const kopie = (x) => (x === undefined ? undefined : structuredCloneVeilig(x));
 function structuredCloneVeilig(x) {
-  return typeof structuredClone === 'function' ? structuredClone(x) : JSON.parse(JSON.stringify(x));
+  if (typeof structuredClone === 'function') return structuredClone(x);
+  // Oudere browsers: via JSON, maar een ArrayBuffer (fotodata) zou dan leeg worden.
+  if (x && x.data instanceof ArrayBuffer) return { ...JSON.parse(JSON.stringify({ ...x, data: null })), data: x.data.slice(0) };
+  return JSON.parse(JSON.stringify(x));
 }
 
 async function lees(store, fn) {
@@ -151,37 +158,89 @@ export async function hopenVanProject(projectId) {
   return lees('hopen', (s) => belofte(s.index('projectId').getAll(projectId)));
 }
 
-/** Verwijdert een project met al zijn hopen in één keer. */
+const fotoIdVan = (hoop) => (hoop && hoop.foto && typeof hoop.foto.fotoId === 'string' ? hoop.foto.fotoId : null);
+
+/** Verwijdert een project met al zijn hopen en hun foto's in één keer. */
 export async function verwijderProject(projectId) {
   if (geheugen) {
     geheugen.projecten.delete(projectId);
-    for (const [id, h] of geheugen.hopen) if (h.projectId === projectId) geheugen.hopen.delete(id);
+    for (const [id, h] of geheugen.hopen) {
+      if (h.projectId !== projectId) continue;
+      if (fotoIdVan(h)) geheugen.fotos.delete(fotoIdVan(h));
+      geheugen.hopen.delete(id);
+    }
     return;
   }
   const db = await openDb();
-  const t = db.transaction(['projecten', 'hopen'], 'readwrite');
+  const t = db.transaction(['projecten', 'hopen', 'fotos'], 'readwrite');
   t.objectStore('projecten').delete(projectId);
   const hopen = t.objectStore('hopen');
+  const fotos = t.objectStore('fotos');
   // Met een callback (niet met await), zodat de transactie zeker actief blijft.
-  const verzoek = hopen.index('projectId').getAllKeys(projectId);
+  const verzoek = hopen.index('projectId').getAll(projectId);
   verzoek.onsuccess = () => {
-    for (const sleutel of verzoek.result) hopen.delete(sleutel);
+    for (const h of verzoek.result) {
+      if (fotoIdVan(h)) fotos.delete(fotoIdVan(h));
+      hopen.delete(h.id);
+    }
   };
   await klaar(t);
 }
 
-/** Bewaart een project en zijn hopen in één keer (bijv. bij dupliceren). */
-export async function bewaarProjectMetHopen(project, hopen) {
+/** Verwijdert één hoop met zijn foto. */
+export async function verwijderHoop(hoop) {
   if (geheugen) {
-    geheugen.projecten.set(project.id, kopie(project));
-    for (const h of hopen) geheugen.hopen.set(h.id, kopie(h));
+    geheugen.hopen.delete(hoop.id);
+    if (fotoIdVan(hoop)) geheugen.fotos.delete(fotoIdVan(hoop));
     return;
   }
   const db = await openDb();
-  const t = db.transaction(['projecten', 'hopen'], 'readwrite');
+  const t = db.transaction(['hopen', 'fotos'], 'readwrite');
+  t.objectStore('hopen').delete(hoop.id);
+  if (fotoIdVan(hoop)) t.objectStore('fotos').delete(fotoIdVan(hoop));
+  await klaar(t);
+}
+
+/** Bewaart een project, zijn hopen en eventuele foto's in één keer (bijv. bij dupliceren). */
+export async function bewaarProjectMetHopen(project, hopen, fotos = []) {
+  if (geheugen) {
+    geheugen.projecten.set(project.id, kopie(project));
+    for (const h of hopen) geheugen.hopen.set(h.id, kopie(h));
+    for (const f of fotos) geheugen.fotos.set(f.id, kopie(f));
+    return;
+  }
+  const db = await openDb();
+  const t = db.transaction(['projecten', 'hopen', 'fotos'], 'readwrite');
   t.objectStore('projecten').put(project);
   for (const h of hopen) t.objectStore('hopen').put(h);
+  for (const f of fotos) t.objectStore('fotos').put(f);
   await klaar(t);
+}
+
+/**
+ * Bewaart een hoop met een nieuwe foto in één keer en ruimt de oude foto op.
+ * foto: { id, type, breedte, hoogte, data: ArrayBuffer }.
+ */
+export async function bewaarHoopMetFoto(hoop, foto, oudeFotoId = null) {
+  if (geheugen) {
+    geheugen.fotos.set(foto.id, kopie(foto));
+    if (oudeFotoId && oudeFotoId !== foto.id) geheugen.fotos.delete(oudeFotoId);
+    geheugen.hopen.set(hoop.id, kopie(hoop));
+    return;
+  }
+  const db = await openDb();
+  const t = db.transaction(['hopen', 'fotos'], 'readwrite');
+  t.objectStore('fotos').put(foto);
+  if (oudeFotoId && oudeFotoId !== foto.id) t.objectStore('fotos').delete(oudeFotoId);
+  t.objectStore('hopen').put(hoop);
+  await klaar(t);
+}
+
+/** Kopie van een foto met een nieuwe sleutel (voor dupliceren), of null. */
+export async function kopieVanFoto(fotoId) {
+  if (!fotoId) return null;
+  const f = await haal('fotos', fotoId);
+  return f ? { ...f, id: maakId() } : null;
 }
 
 export async function instellingen() {
@@ -194,25 +253,62 @@ export async function bewaarInstellingen(wijzigingen) {
   return bewaar('instellingen', { ...huidig, ...wijzigingen, sleutel: SLEUTEL_INSTELLINGEN });
 }
 
-/** Alle gegevens voor een back-up. */
-export async function exporteer() {
+// ---------------------------------------------------------------------------
+// Foto's als tekst (base64) voor de back-up
+// ---------------------------------------------------------------------------
+
+export function naarBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let tekst = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    tekst += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(tekst);
+}
+
+export function uitBase64(tekst) {
+  const binair = atob(tekst);
+  const bytes = new Uint8Array(binair.length);
+  for (let i = 0; i < binair.length; i += 1) bytes[i] = binair.charCodeAt(i);
+  return bytes.buffer;
+}
+
+/**
+ * Alle gegevens voor een back-up. Met metFotos: true gaan de foto's mee die bij
+ * een hoop horen, als base64-tekst.
+ */
+export async function exporteer({ metFotos = false } = {}) {
   const [projecten, hopen, materialen, inst] = await Promise.all([
     alle('projecten'),
     alle('hopen'),
     alle('materialen'),
     instellingen(),
   ]);
-  return { projecten, hopen, materialen, instellingen: inst };
+  const fotos = [];
+  if (metFotos) {
+    const nodig = new Set(hopen.map(fotoIdVan).filter(Boolean));
+    for (const f of await alle('fotos')) {
+      if (!nodig.has(f.id)) continue;
+      fotos.push({ id: f.id, type: f.type, breedte: f.breedte, hoogte: f.hoogte, data: naarBase64(f.data) });
+    }
+  } else {
+    // Zonder foto's: de verwijzing en de punten gaan niet mee, de maten wel.
+    for (const h of hopen) if (h.foto) h.foto = null;
+  }
+  return { projecten, hopen, materialen, instellingen: inst, fotos };
 }
 
 /** Vervangt alle gegevens door een (gecontroleerde) back-up, in één transactie. */
-export async function vervangAlles({ projecten, hopen, materialen, instellingen: inst }) {
+export async function vervangAlles({ projecten, hopen, materialen, instellingen: inst, fotos = [] }) {
   const nieuweInst = { ...STANDAARD_INSTELLINGEN, ...(await instellingen()), ...inst, sleutel: SLEUTEL_INSTELLINGEN };
+  // Eerst omzetten (buiten de transactie, die mag niet wachten).
+  const fotoRecords = fotos.map((f) => ({ id: f.id, type: f.type, breedte: f.breedte, hoogte: f.hoogte, data: uitBase64(f.data) }));
   if (geheugen) {
     geheugen.projecten = new Map(projecten.map((p) => [p.id, kopie(p)]));
     geheugen.hopen = new Map(hopen.map((h) => [h.id, kopie(h)]));
     geheugen.materialen = new Map(materialen.map((m) => [m.id, kopie(m)]));
     geheugen.instellingen = new Map([[SLEUTEL_INSTELLINGEN, nieuweInst]]);
+    geheugen.fotos = new Map(fotoRecords.map((f) => [f.id, f]));
     return;
   }
   const db = await openDb();
@@ -221,6 +317,7 @@ export async function vervangAlles({ projecten, hopen, materialen, instellingen:
   for (const p of projecten) t.objectStore('projecten').put(p);
   for (const h of hopen) t.objectStore('hopen').put(h);
   for (const m of materialen) t.objectStore('materialen').put(m);
+  for (const f of fotoRecords) t.objectStore('fotos').put(f);
   t.objectStore('instellingen').put(nieuweInst);
   await klaar(t);
 }
