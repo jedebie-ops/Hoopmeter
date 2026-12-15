@@ -1,5 +1,7 @@
 # Hoopmeter
 
+**Open de app: https://jedebie-ops.github.io/Hoopmeter/**
+
 Webapp om op de telefoon het volume en gewicht van voorraadhopen te schatten.
 Alle uitkomsten zijn schattingen; de werkelijke hoeveelheid kan afwijken.
 
