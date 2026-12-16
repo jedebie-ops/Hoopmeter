@@ -10,3 +10,6 @@ geen server en er wordt niets gevolgd.
 
 Installeren: open de app in Safari (iPhone: Deel, "Zet op beginscherm") of
 Chrome (Android: menu, "App installeren").
+
+Maak geregeld een back-up via het tabblad Meer: de gegevens staan alleen op
+het toestel, en een browser kan websitegegevens wissen.
