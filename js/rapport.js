@@ -12,13 +12,42 @@ import {
   bronTekst,
   maakCsv,
   veiligeBestandsnaam,
+  scanDetail,
+  scanTekst,
+  ASSEN,
   VORMEN,
 } from './core.js';
 import { el } from './dom.js';
 
 const SCHATTING =
-  'Dit zijn schattingen op basis van een vaste vorm en gemeten maten. De werkelijke hoeveelheid kan afwijken. ' +
+  'Dit zijn schattingen op basis van een vaste vorm met gemeten maten, of van een scan. De werkelijke hoeveelheid kan afwijken. ' +
   'Controleer het gewicht met een weegbon of bij de leverancier.';
+
+const isScan = (hoop) => methodeCode(hoop) === 'D';
+const celTekst = (c) => (Number.isFinite(c) ? `${formatGetal(c, c < 0.01 ? 3 : 2)} m` : '–');
+
+/** Gegevens van de scan voor het rapport (methode D). */
+function scanRegels(hoop) {
+  const s = hoop.scan || {};
+  const u = s.uitkomst || {};
+  const regel = (dt, dd) => [el('dt', {}, dt), el('dd', {}, dd)];
+  const basis = s.basis && s.basis.soort === 'horizontaal'
+    ? `horizontaal op ${formatGetal(s.basis.hoogte, 2)} m`
+    : `automatisch langs de omtrek${Number.isFinite(u.helling) ? `, helling ${formatGetal(u.helling, 1)}%` : ''}`;
+  return [
+    regel('Scanbestand', `${s.bestand || 'scan'}${s.formaat ? ` (${s.formaat})` : ''}`),
+    Number.isFinite(s.punten) ? regel('Punten', s.punten.toLocaleString('nl-NL')) : null,
+    s.datum ? regel('Scan ingelezen', formatDatum(s.datum)) : null,
+    regel('As naar boven', `${ASSEN[s.as] ?? 'Z'}${s.omgekeerd ? ', omgedraaid' : ''}`),
+    regel('Schaalfactor', formatInvoer(Number.isFinite(s.schaal) ? s.schaal : 1)),
+    regel('Celgrootte', celTekst(s.cel)),
+    regel('Basisvlak', basis),
+    Number.isFinite(u.rms) ? regel('Afwijking van de grond (RMS)', `${formatGetal(u.rms, 3)} m`) : null,
+    regel('Drempel', `${formatGetal(Number.isFinite(s.drempel) ? s.drempel : 0.05, 2)} m`),
+    Number.isFinite(u.oppervlak) ? regel('Oppervlak van de hoop', `${formatGetal(u.oppervlak, 1)} m²`) : null,
+    Number.isFinite(u.aangevuld) ? regel('Aangevulde cellen', `${formatGetal(u.aangevuld * 100, 0)}%`) : null,
+  ];
+}
 
 function tijdTekst(datum) {
   const d = `${String(datum.getDate()).padStart(2, '0')}-${String(datum.getMonth() + 1).padStart(2, '0')}-${datum.getFullYear()}`;
@@ -38,8 +67,9 @@ const pct = (f) => `${formatInvoer(f * 100)}%`;
 /**
  * Bouwt het rapport als element. `hopen` is één hoop (rapport per hoop) of alle hopen van het project.
  * fotos: { [hoopId]: { src (data-URL), breedte, hoogte } } met de foto en de gezette lijnen.
+ * kaarten: { [hoopId]: { src, breedte, hoogte } } met de hoogtekaart van de scan.
  */
-export function maakRapport({ project, hopen, instellingen, gemaakt = new Date(), perHoop = false, fotos = {} }) {
+export function maakRapport({ project, hopen, instellingen, gemaakt = new Date(), perHoop = false, fotos = {}, kaarten = {} }) {
   const rijen = hopen.map((h) => ({ hoop: h, r: berekenHoop(h, instellingen) }));
   const totaal = totaalHopen(rijen.map((x) => x.r));
   const titel = perHoop ? `Rapport ${hopen[0]?.naam ?? ''}` : `Rapport ${project.naam}`;
@@ -71,8 +101,10 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
     el('tbody', {}, rijen.map(({ hoop, r }) => el('tr', {},
       el('td', {}, hoop.naam, hoop.datum ? el('span', { class: 'klein' }, formatDatum(hoop.datum)) : null),
       el('td', {}, hoop.materiaalNaam || '–'),
-      el('td', {}, VORMEN[hoop.vorm]?.naam ?? '', el('br'), matenTekst(hoop.vorm, hoop.maten, hoop.matenBron)),
-      el('td', { class: 'getal' }, r.volume === null ? 'maten onvolledig' : formatGetal(r.volume, 1)),
+      isScan(hoop)
+        ? el('td', {}, 'Scan', el('br'), scanDetail(hoop.scan))
+        : el('td', {}, VORMEN[hoop.vorm]?.naam ?? '', el('br'), matenTekst(hoop.vorm, hoop.maten, hoop.matenBron)),
+      el('td', { class: 'getal' }, r.volume === null ? (isScan(hoop) ? 'geen scan' : 'maten onvolledig') : formatGetal(r.volume, 1)),
       el('td', { class: 'getal' }, r.sigma === null ? '' : `± ${formatGetal(r.sigma, 1)}`),
       el('td', { class: 'getal' }, r.dichtheid === null ? '–' : formatGetal(r.dichtheid, 2)),
       el('td', { class: 'getal' }, r.ton === null ? '–' : formatGetal(r.ton, 1)),
@@ -101,20 +133,22 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
     el('h3', {}, hoop.naam),
     el('dl', { class: 'gegevens' },
       el('dt', {}, 'Methode'), el('dd', {}, methodeTekst(hoop)),
-      el('dt', {}, 'Vorm'), el('dd', {}, VORMEN[hoop.vorm]?.naam ?? ''),
-      ...(VORMEN[hoop.vorm]?.maten ?? []).map((m) => [
-        el('dt', {}, `${m.label} (${m.symbool})`),
-        el('dd', {}, maatTekst(hoop, m.key)),
-      ]),
-      el('dt', {}, methodeCode(hoop) === 'A' ? 'Meetonzekerheid per maat' : 'Meetonzekerheid per zelf ingevulde maat'),
-      el('dd', {}, `± ${formatGetal(r.meetOnzekerheid, 2)} m`),
-      el('dt', {}, 'Vormafwijking'), el('dd', {}, pct(r.vormAfwijking)),
+      isScan(hoop) ? scanRegels(hoop) : [
+        el('dt', {}, 'Vorm'), el('dd', {}, VORMEN[hoop.vorm]?.naam ?? ''),
+        ...(VORMEN[hoop.vorm]?.maten ?? []).map((m) => [
+          el('dt', {}, `${m.label} (${m.symbool})`),
+          el('dd', {}, maatTekst(hoop, m.key)),
+        ]),
+        el('dt', {}, methodeCode(hoop) === 'A' ? 'Meetonzekerheid per maat' : 'Meetonzekerheid per zelf ingevulde maat'),
+        el('dd', {}, `± ${formatGetal(r.meetOnzekerheid, 2)} m`),
+        el('dt', {}, 'Vormafwijking'), el('dd', {}, pct(r.vormAfwijking)),
+      ],
       el('dt', {}, 'Materiaal'), el('dd', {}, hoop.materiaalNaam || '–'),
       el('dt', {}, 'Dichtheid (indicatief)'), el('dd', {}, r.dichtheid === null ? '–' : `${formatGetal(r.dichtheid, 2)} t/m³`),
       hoop.datum ? [el('dt', {}, 'Datum meting'), el('dd', {}, formatDatum(hoop.datum))] : null,
       hoop.locatie ? [el('dt', {}, 'Locatie'), el('dd', {}, hoop.locatie)] : null,
       hoop.gps ? [el('dt', {}, 'GPS-positie'), el('dd', {}, gpsTekst(hoop.gps))] : null,
-      el('dt', {}, 'Volume'), el('dd', {}, r.volume === null ? 'maten onvolledig' : [el('span', { class: 'heel' }, `${formatGetal(r.volume, 1)} m³`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigma, 1)} m³`)]),
+      el('dt', {}, 'Volume'), el('dd', {}, r.volume === null ? (isScan(hoop) ? 'geen scan' : 'maten onvolledig') : [el('span', { class: 'heel' }, `${formatGetal(r.volume, 1)} m³`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigma, 1)} m³`)]),
       el('dt', {}, 'Gewicht'), el('dd', {}, r.ton === null ? '–' : [el('span', { class: 'heel' }, `${formatGetal(r.ton, 1)} ton`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigmaTon, 1)} ton`)]),
     ),
     hoop.notities ? el('p', {}, el('strong', {}, 'Notities: '), hoop.notities) : null,
@@ -123,19 +157,28 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
         el('img', { src: fotos[hoop.id].src, width: String(fotos[hoop.id].breedte), height: String(fotos[hoop.id].hoogte), alt: `Foto van ${hoop.naam} met de gezette meetlijnen` }),
         el('figcaption', {}, 'Foto met referentie (geel), voetlijn (blauw), hoogte (rood) en bovenkant (groen).'))
       : null,
+    kaarten[hoop.id]
+      ? el('figure', { class: 'rapport-foto' },
+        el('img', { src: kaarten[hoop.id].src, width: String(kaarten[hoop.id].breedte), height: String(kaarten[hoop.id].hoogte), alt: `Hoogtekaart van ${hoop.naam} met de omtrek` }),
+        el('figcaption', {}, 'Hoogtekaart in bovenaanzicht met de omtrek (geel). Lichter is lager; buiten de omtrek telt niet mee.'))
+      : null,
   ));
   const metB = hopen.some((h) => methodeCode(h).includes('B'));
   const metC = hopen.some((h) => methodeCode(h).includes('C'));
+  const metD = hopen.some(isScan);
+  const metVorm = hopen.some((h) => !isScan(h));
 
   const aannames = el('ul', {},
-    el('li', {}, 'Methode A: het volume is berekend met een vaste vorm. Een echte hoop wijkt daar altijd wat van af.'),
-    el('li', {}, 'De marge combineert de meetonzekerheid van elke maat (doorgerekend via de formule) en de vormafwijking, kwadratisch opgeteld. De marge is indicatief en geen garantie.'),
+    metVorm ? el('li', {}, 'Methode A: het volume is berekend met een vaste vorm. Een echte hoop wijkt daar altijd wat van af.') : null,
+    metVorm ? el('li', {}, 'De marge combineert de meetonzekerheid van elke maat (doorgerekend via de formule) en de vormafwijking, kwadratisch opgeteld. De marge is indicatief en geen garantie.') : null,
     metB ? el('li', {}, 'Methode B: maten uit een foto, geschaald met een referentie van bekende lengte. Aangenomen is dat de camera haaks op de hoop stond en de referentie even ver weg stond als de hoop. Per fotomaat is 3% marge gerekend, plus de onzekerheid van de gezette punten.') : null,
     metC ? el('li', {}, 'Methode C: hoogte = ooghoogte + horizontale afstand × tan(hoek), met de afstand tot recht onder de top. Gerekend is met ± 1° voor de hoek (meer als de metingen meer spreiden) en de opgegeven meetfout van de afstand. Aangenomen is vlak terrein tussen meter en hoop.') : null,
     metB || metC ? el('li', {}, 'Bij een gemeten maat vervangt de marge van de foto of de kantelsensor de vaste meetonzekerheid per maat.') : null,
+    metD ? el('li', {}, 'Methode D: volume uit een scan (puntenwolk). De punten zijn per cel van een raster gemiddeld; lege cellen binnen de omtrek zijn aangevuld uit de buurcellen. Het basisvlak is met de kleinste kwadraten gefit op de grond langs de omtrek, waarbij afwijkende punten (meer dan 2σ) afvallen, of ligt horizontaal op een opgegeven hoogte. Alleen cellen die meer dan de drempel boven het basisvlak liggen, tellen mee.') : null,
+    metD ? el('li', {}, 'Bij een scan combineert de marge de afwijking van de grond ten opzichte van het basisvlak (oppervlak × RMS) en het verschil met een twee keer zo grove cel, kwadratisch opgeteld. De schaal en de volledigheid van de scan zelf zitten niet in de marge. De marge is indicatief en geen garantie.') : null,
     hopen.length > 1 ? el('li', {}, 'Bij het totaal zijn de marges van de hopen als onafhankelijk opgeteld.') : null,
     el('li', {}, 'De dichtheid is een indicatieve waarde. De onzekerheid in de dichtheid zit niet in de marge.'),
-    el('li', {}, 'Aangenomen is dat de hoop op een vlakke ondergrond ligt.'),
+    metVorm ? el('li', {}, 'Bij vorm en maten is aangenomen dat de hoop op een vlakke ondergrond ligt.') : null,
   );
 
   return el('article', { class: 'rapport', 'data-rapport': '' },
@@ -166,9 +209,13 @@ export function maakCsvTekst({ project, hopen, instellingen }) {
     return [
       project.naam, h.naam, h.materiaalNaam || '', formatDatum(h.datum), h.locatie || '',
       h.gps ? { getal: h.gps.lat, decimalen: 6 } : '', h.gps ? { getal: h.gps.lon, decimalen: 6 } : '',
-      methodeCode(h), VORMEN[h.vorm]?.naam ?? '', matenTekst(h.vorm, h.maten, h.matenBron),
+      methodeCode(h),
+      isScan(h) ? 'Scan' : VORMEN[h.vorm]?.naam ?? '',
+      isScan(h) ? scanTekst(h.scan) : matenTekst(h.vorm, h.maten, h.matenBron),
       r.volume, r.sigma, r.dichtheid === null ? null : { getal: r.dichtheid, decimalen: 3 }, r.ton, r.sigmaTon,
-      { getal: r.meetOnzekerheid, decimalen: 3 }, { getal: r.vormAfwijking * 100, decimalen: 1 }, h.notities || '',
+      isScan(h) ? '' : { getal: r.meetOnzekerheid, decimalen: 3 },
+      isScan(h) ? '' : { getal: r.vormAfwijking * 100, decimalen: 1 },
+      h.notities || '',
     ];
   });
   const t = totaalHopen(resultaten);

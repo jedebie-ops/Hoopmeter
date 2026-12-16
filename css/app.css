@@ -899,6 +899,8 @@ p { margin: 0 0 .75rem; }
 .gebied-schets { grid-area: schets; }
 .gebied-maten { grid-area: maten; margin-bottom: 1rem; }
 .gebied-resultaat { grid-area: resultaat; }
+.gebied-scan { grid-area: scan; }
+.hoop-raster.met-scan { grid-template-areas: "scan" "resultaat"; }
 
 @media (min-width: 600px) {
   .hoop-raster {
@@ -909,6 +911,8 @@ p { margin: 0 0 .75rem; }
   }
   .gebied-schets { padding-top: 2.4rem; }
   .gebied-maten .kop, .gebied-resultaat { margin-top: .25rem; }
+  .hoop-raster.met-scan { grid-template-areas: "scan resultaat"; }
+  .met-scan .gebied-resultaat { margin-top: 3.1rem; }
 }
 
 @media (orientation: landscape) and (max-height: 500px) {
@@ -1180,3 +1184,100 @@ dd.groot { font-family: var(--cijfers); font-size: 1.5rem; font-variant-numeric:
   .rapport h3 { break-after: avoid; }
   .schatting { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
+
+/* ---------- scan importeren (methode D) ---------- */
+
+.volume-uit { margin-bottom: .25rem; }
+.volume-uit .segmenten { margin-bottom: 0; }
+.segmenten-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.scan-samenvatting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 8.5rem);
+  gap: .75rem;
+  align-items: start;
+  margin-bottom: 1rem;
+}
+.scan-samenvatting > .uitleg, .scan-samenvatting > .knop, .scan-bestand { grid-column: 1 / -1; }
+.scan-bestand { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+.scan-samenvatting .gegevens { grid-template-columns: auto minmax(0, 1fr); margin: 0; }
+.scan-samenvatting .gegevens dd { overflow-wrap: anywhere; }
+.scan-kaart-klein {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--lijn);
+  border-radius: 6px;
+  background: #FFFFFF;
+}
+.segment-sub { display: block; font-size: .72rem; font-weight: 600; line-height: 1.1; }
+
+.scan-scherm > .scan-stap { margin-bottom: 1rem; }
+.scan-stap > .kop:first-child { margin-top: 0; }
+.scan-stap > p { margin: 0 0 .75rem; }
+.scan-stap .knoppen { margin-bottom: .75rem; }
+.scan-stap .uitklap { margin: .75rem 0 0; }
+.scan-stap .uitklap .knop { margin-top: .5rem; }
+.scan-eerder { padding: .5rem .75rem; border-radius: 6px; background: var(--actie-zacht); }
+
+.scan-voortgang { margin: .75rem 0; }
+.scan-voortgang .voortgang-tekst { margin: 0 0 .35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.scan-voortgang progress {
+  display: block;
+  width: 100%;
+  height: 14px;
+  margin-bottom: .6rem;
+  accent-color: var(--actie);
+}
+
+.scan-stap .gegevens { margin-bottom: .75rem; }
+.scan-stap .segmenten { margin-bottom: .35rem; }
+.scan-zij-figuur { margin: .9rem 0; }
+.scan-zij {
+  display: block;
+  width: 100%;
+  height: 150px;
+  border-radius: 6px;
+  background: var(--vlak-2);
+  border: 1px solid var(--lijn);
+}
+.scan-zij-figuur figcaption { margin-top: .3rem; }
+
+.scan-stap-kaart { margin-top: 1.25rem; }
+.scan-venster { background: var(--vlak-2); border: 1px solid var(--lijn); }
+/* Liggend: kaart links en zo hoog als het scherm toelaat; uitleg, knoppen en legenda rechts. */
+@media (orientation: landscape) and (min-width: 640px) {
+  .scan-stap-kaart:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+    grid-template-areas: "kop kop" "kaart instructie" "kaart werkbalk" "kaart legenda" "kaart knoppen";
+    grid-template-rows: auto auto auto auto 1fr;
+    column-gap: 1rem;
+    align-items: start;
+  }
+  .scan-stap-kaart > .kop { grid-area: kop; }
+  .scan-stap-kaart > .foto-instructie { grid-area: instructie; }
+  .scan-stap-kaart > .scan-kaart-plek { grid-area: kaart; }
+  .scan-stap-kaart > .werkbalk { grid-area: werkbalk; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 0 .75rem; }
+  .scan-stap-kaart > .scan-legenda { grid-area: legenda; margin-top: 0; }
+  .scan-stap-kaart > .knoppen { grid-area: knoppen; }
+  .scan-stap-kaart .scan-venster {
+    height: calc(100vh - var(--balk-hoogte) - var(--tab-hoogte) - 1.5rem);
+    height: calc(100dvh - var(--balk-hoogte) - var(--tab-hoogte) - env(safe-area-inset-bottom) - 1.5rem);
+    min-height: 180px;
+  }
+}
+.scan-legenda { margin: .6rem 0 .75rem; }
+.scan-legenda-balk { display: block; width: 100%; height: 14px; border-radius: 3px; image-rendering: auto; }
+.scan-legenda-tekst {
+  display: flex;
+  justify-content: space-between;
+  gap: .5rem;
+  margin-top: .25rem;
+  color: var(--inkt-zacht);
+  font-size: .9rem;
+  font-variant-numeric: tabular-nums;
+}
+.scan-gegevens { margin: .75rem 0 .5rem; }
+.scan-gegevens dd { font-family: var(--cijfers); font-variant-numeric: tabular-nums; }
+.scan-stap .resultaat + .knop { margin-top: 1rem; }

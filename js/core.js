@@ -258,7 +258,9 @@ export function berekenHoop(hoop, standaard = STANDAARD_INSTELLINGEN) {
     meetOnzekerheid: getalOf(hoop.meetOnzekerheid, standaard.meetOnzekerheid),
     vormAfwijking: getalOf(hoop.vormAfwijking, standaard.vormAfwijking),
   };
-  const r = berekenVolume(hoop.vorm, hoop.maten || {}, { ...opties, maatSigma: gemetenSigma(hoop) });
+  const r = hoop.volumeBron === 'scan'
+    ? scanResultaat(hoop)
+    : berekenVolume(hoop.vorm, hoop.maten || {}, { ...opties, maatSigma: gemetenSigma(hoop) });
   const rho = Number.isFinite(hoop.dichtheid) && hoop.dichtheid > 0 ? hoop.dichtheid : null;
   const ton = r.volume !== null && rho !== null ? r.volume * rho : null;
   const sigmaTon = r.sigma !== null && rho !== null ? r.sigma * rho : null;
@@ -289,6 +291,22 @@ export function totaalHopen(resultaten) {
     }
   }
   return { geteld, volume, sigma: Math.sqrt(varV), ton, sigmaTon: Math.sqrt(varT), zonderTon };
+}
+
+/** Volume uit de bewaarde uitkomst van de scan (methode D). */
+function scanResultaat(hoop) {
+  const u = hoop.scan && hoop.scan.uitkomst;
+  const geldig = u && Number.isFinite(u.volume) && u.volume >= 0 && Number.isFinite(u.sigma) && u.sigma >= 0;
+  return {
+    ok: Boolean(geldig),
+    compleet: Boolean(geldig),
+    fouten: {},
+    waarschuwingen: [],
+    volume: geldig ? u.volume : null,
+    sigma: geldig ? u.sigma : null,
+    sigmaMeet: null,
+    sigmaVorm: null,
+  };
 }
 
 /** Eigen onzekerheid alleen voor maten die echt uit een foto of de kantelsensor komen. */
@@ -520,8 +538,9 @@ export function kantelHoogte({ hoeken, afstand: d, extra = 0, sigmaAfstand = 0, 
   return { ...uit, D, hoogte, sigma, sigmaHoek };
 }
 
-/** Welke methoden een hoop gebruikt: 'A', 'A+B', 'A+C' of 'A+B+C'. */
+/** Welke methoden een hoop gebruikt: 'A', 'A+B', 'A+C', 'A+B+C', of 'D' (scan). */
 export function methodeCode(hoop) {
+  if (hoop && hoop.volumeBron === 'scan') return 'D';
   const bron = (hoop && hoop.matenBron) || {};
   const keys = (VORMEN[hoop && hoop.vorm] || { maten: [] }).maten.map((m) => m.key);
   const bronnen = new Set(keys.map((k) => bron[k]));
@@ -531,6 +550,7 @@ export function methodeCode(hoop) {
 /** Uitgeschreven methode voor het rapport. */
 export function methodeTekst(hoop) {
   const code = methodeCode(hoop);
+  if (code === 'D') return 'D: volume uit een scan (puntenwolk)';
   const delen = ['A: vorm en maten'];
   if (code.includes('B')) delen.push('B: maten uit een foto met referentie');
   if (code.includes('C')) delen.push('C: hoogte met de kantelsensor');
@@ -541,6 +561,515 @@ export function methodeTekst(hoop) {
 export function bronTekst(bron, sigma) {
   const naam = bron === 'foto' ? 'uit foto' : bron === 'kantel' ? 'uit kantelsensor' : 'zelf ingevuld';
   return Number.isFinite(sigma) && bron !== 'hand' ? `${naam}, ± ${formatGetal(sigma, 2)} m` : naam;
+}
+
+// ---------------------------------------------------------------------------
+// Fase 3: volume uit een scan (methode D)
+// Assen: u en v liggen horizontaal, w wijst omhoog (rechtshandig). Het raster
+// telt per cel het aantal punten en de som en kwadratensom van de hoogte.
+// ---------------------------------------------------------------------------
+
+export const ASSEN = Object.freeze(['X', 'Y', 'Z']);
+/** Cellen die minder dan dit boven het basisvlak liggen, tellen niet mee (m). */
+export const SCAN_DREMPEL = 0.05;
+/** Meer cellen past niet goed in het geheugen van een telefoon. */
+export const MAX_CELLEN = 1_000_000;
+/** Gemiddeld zoveel punten per cel bij de automatische celgrootte. */
+export const PUNTEN_PER_CEL = 8;
+/** Grens voor de waarschuwing over aangevulde cellen. */
+export const MAX_AANGEVULD = 0.2;
+
+/**
+ * Welke as omhoog wijst: de as met de kleinste spreiding. De richting volgt uit
+ * de scheefheid: een hoop steekt boven de grond uit, dus de meeste punten liggen laag.
+ * steekproef: [x0, y0, z0, x1, ...]. Geeft { as: 0|1|2, omgekeerd, spreiding: [sx, sy, sz] }.
+ */
+export function kiesAsOmhoog(steekproef) {
+  const n = Math.floor((steekproef ? steekproef.length : 0) / 3);
+  if (n < 3) return { as: 2, omgekeerd: false, spreiding: [0, 0, 0] };
+  const gem = [0, 0, 0];
+  for (let i = 0; i < n; i += 1) for (let k = 0; k < 3; k += 1) gem[k] += steekproef[i * 3 + k];
+  for (let k = 0; k < 3; k += 1) gem[k] /= n;
+  const m2 = [0, 0, 0];
+  const m3 = [0, 0, 0];
+  for (let i = 0; i < n; i += 1) {
+    for (let k = 0; k < 3; k += 1) {
+      const d = steekproef[i * 3 + k] - gem[k];
+      m2[k] += d * d;
+      m3[k] += d * d * d;
+    }
+  }
+  const spreiding = m2.map((m) => Math.sqrt(m / n));
+  let as = 2;
+  for (const k of [1, 0]) if (spreiding[k] < spreiding[as]) as = k;
+  return { as, omgekeerd: m3[as] < 0, spreiding };
+}
+
+/**
+ * Van bestandsassen naar (u, v, w). Geeft indexen en tekens: u = su · p[iu], enz.
+ * Rechtshandig, zodat het bovenaanzicht niet gespiegeld is.
+ */
+export function assen(as, omgekeerd = false) {
+  const f = omgekeerd ? -1 : 1;
+  if (as === 0) return { iu: 1, iv: 2, iw: 0, su: f, sv: 1, sw: f };
+  if (as === 1) return { iu: 0, iv: 2, iw: 1, su: f, sv: -1, sw: f };
+  return { iu: 0, iv: 1, iw: 2, su: f, sv: 1, sw: f };
+}
+
+/** Omhullende doos na het kiezen van de as en de schaal: { u: [min, max], v: [...], w: [...] }. */
+export function doosNa(min, max, as, omgekeerd, schaal = 1) {
+  const t = assen(as, omgekeerd);
+  const bereik = (i, s) => {
+    const a = min[i] * s * schaal;
+    const b = max[i] * s * schaal;
+    return [Math.min(a, b), Math.max(a, b)];
+  };
+  return { u: bereik(t.iu, t.su), v: bereik(t.iv, t.sv), w: bereik(t.iw, t.sw) };
+}
+
+const MOOI = [1, 2, 2.5, 5, 10];
+
+/** Rondt een celgrootte af op 1, 2, 2,5 of 5 × 10ⁿ. */
+export function mooieCel(c) {
+  if (!(c > 0) || !Number.isFinite(c)) return 0.1;
+  const basis = 10 ** Math.floor(Math.log10(c));
+  let beste = 1;
+  let verschil = Infinity;
+  for (const m of MOOI) {
+    const d = Math.abs(Math.log(c / (m * basis)));
+    if (d < verschil) {
+      verschil = d;
+      beste = m;
+    }
+  }
+  return Number((beste * basis).toPrecision(6));
+}
+
+function grotereCel(c) {
+  const basis = 10 ** Math.floor(Math.log10(c) + 1e-9);
+  const m = c / basis;
+  const volgende = MOOI.find((r) => r > m * (1 + 1e-9)) || 10;
+  return Number((volgende * basis).toPrecision(6));
+}
+
+/** Aantal cellen in een gebied van breedte × diepte. */
+export function rasterAfmeting(breedte, diepte, cel) {
+  const nx = Math.floor(Math.max(0, breedte) / cel) + 1;
+  const ny = Math.floor(Math.max(0, diepte) / cel) + 1;
+  return { nx, ny, cellen: nx * ny };
+}
+
+/** Maakt de cel groter tot het raster binnen MAX_CELLEN past; minstens 1 mm. */
+export function begrensCel(cel, breedte, diepte) {
+  let c = Number.isFinite(cel) && cel > 0 ? Math.max(cel, 0.001) : 0.1;
+  for (let i = 0; i < 200 && rasterAfmeting(breedte, diepte, c).cellen > MAX_CELLEN; i += 1) c = grotereCel(c);
+  return c;
+}
+
+/** Automatische celgrootte: gemiddeld PUNTEN_PER_CEL punten per cel, mooi afgerond. */
+export function autoCelgrootte(aantal, breedte, diepte) {
+  const opp = Math.max(breedte * diepte, 1e-6);
+  return begrensCel(mooieCel(Math.sqrt((PUNTEN_PER_CEL * opp) / Math.max(1, aantal))), breedte, diepte);
+}
+
+/** Leeg raster. Hoogtes worden opgeslagen ten opzichte van w0. */
+export function maakRaster({ u0, v0, w0 = 0, cel, nx, ny }) {
+  const n = nx * ny;
+  return { u0, v0, w0, cel, nx, ny, aantal: new Uint32Array(n), som: new Float64Array(n), som2: new Float64Array(n), punten: 0 };
+}
+
+/** Zet één punt in het raster. Geeft false als het buiten het raster valt. */
+export function rasterVoegToe(r, u, v, w) {
+  const i = Math.floor((u - r.u0) / r.cel);
+  const j = Math.floor((v - r.v0) / r.cel);
+  const z = w - r.w0;
+  // !(i >= 0) vangt ook NaN af; een ongeldige hoogte zou de hele cel bederven.
+  if (!(i >= 0 && j >= 0 && i < r.nx && j < r.ny) || !Number.isFinite(z)) return false;
+  const k = j * r.nx + i;
+  r.aantal[k] += 1;
+  r.som[k] += z;
+  r.som2[k] += z * z;
+  r.punten += 1;
+  return true;
+}
+
+/** Gemiddelde hoogte per cel (ten opzichte van w0); NaN voor lege cellen. */
+export function celHoogtes(r) {
+  const z = new Float64Array(r.nx * r.ny);
+  for (let k = 0; k < z.length; k += 1) z[k] = r.aantal[k] > 0 ? r.som[k] / r.aantal[k] : NaN;
+  return z;
+}
+
+/** Raster met cellen van dubbele grootte (2 × 2 samengevoegd), zelfde oorsprong. */
+export function verdubbelCel(r) {
+  const nx = Math.ceil(r.nx / 2);
+  const ny = Math.ceil(r.ny / 2);
+  const g = maakRaster({ u0: r.u0, v0: r.v0, w0: r.w0, cel: r.cel * 2, nx, ny });
+  for (let j = 0; j < r.ny; j += 1) {
+    for (let i = 0; i < r.nx; i += 1) {
+      const k = j * r.nx + i;
+      if (r.aantal[k] === 0) continue;
+      const q = (j >> 1) * nx + (i >> 1);
+      g.aantal[q] += r.aantal[k];
+      g.som[q] += r.som[k];
+      g.som2[q] += r.som2[k];
+    }
+  }
+  g.punten = r.punten;
+  return g;
+}
+
+/** Oppervlak van een omtrek [[u, v], ...] (m2), ook bij een holle vorm. */
+export function omtrekOppervlak(p) {
+  if (!Array.isArray(p) || p.length < 3) return 0;
+  let s = 0;
+  for (let i = 0; i < p.length; i += 1) {
+    const a = p[i];
+    const b = p[(i + 1) % p.length];
+    s += a[0] * b[1] - b[0] * a[1];
+  }
+  return Math.abs(s) / 2;
+}
+
+/** Ligt (u, v) binnen de omtrek? (straalmethode) */
+export function puntInOmtrek(u, v, p) {
+  let binnen = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i, i += 1) {
+    const a = p[i];
+    const b = p[j];
+    if ((a[1] > v) !== (b[1] > v) && u < ((b[0] - a[0]) * (v - a[1])) / (b[1] - a[1]) + a[0]) binnen = !binnen;
+  }
+  return binnen;
+}
+
+/** Kortste afstand van (u, v) tot de rand van de omtrek. */
+export function afstandTotRand(u, v, p) {
+  let beste = Infinity;
+  for (let i = 0; i < p.length; i += 1) {
+    beste = Math.min(beste, afstandTotLijnstuk(u, v, p[i], p[(i + 1) % p.length]));
+  }
+  return beste;
+}
+
+function afstandTotLijnstuk(u, v, a, b) {
+  const du = b[0] - a[0];
+  const dv = b[1] - a[1];
+  const l2 = du * du + dv * dv;
+  let t = l2 > 0 ? ((u - a[0]) * du + (v - a[1]) * dv) / l2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(u - (a[0] + t * du), v - (a[1] + t * dv));
+}
+
+/** Cellen waarvan het middelpunt binnen de omtrek ligt (1 = binnen). */
+export function binnenMasker(r, p) {
+  const { nx, ny, cel, u0, v0 } = r;
+  const masker = new Uint8Array(nx * ny);
+  const snijpunten = [];
+  for (let j = 0; j < ny; j += 1) {
+    const v = v0 + (j + 0.5) * cel;
+    snijpunten.length = 0;
+    for (let a = 0, b = p.length - 1; a < p.length; b = a, a += 1) {
+      const pa = p[a];
+      const pb = p[b];
+      if ((pa[1] > v) !== (pb[1] > v)) snijpunten.push(((pb[0] - pa[0]) * (v - pa[1])) / (pb[1] - pa[1]) + pa[0]);
+    }
+    snijpunten.sort((x, y) => x - y);
+    for (let s = 0; s + 1 < snijpunten.length; s += 2) {
+      // Middelpunt binnen: links ≤ u < rechts, gelijk aan puntInOmtrek.
+      const van = Math.max(0, Math.ceil((snijpunten[s] - u0) / cel - 0.5));
+      const tot = Math.min(nx - 1, Math.ceil((snijpunten[s + 1] - u0) / cel - 0.5) - 1);
+      for (let i = van; i <= tot; i += 1) masker[j * nx + i] = 1;
+    }
+  }
+  return masker;
+}
+
+/**
+ * Vult lege cellen binnen de omtrek, golf voor golf, met het gemiddelde van de
+ * gevulde buurcellen (8 buren). Ook cellen buiten de omtrek tellen als buur.
+ * Wijzigt z. Geeft { aangevuld, leegOver }.
+ */
+export function vulLeeg(z, masker, nx, ny) {
+  const nieuw = new Uint8Array(z.length); // 1 = staat al in de golf
+  let golf = [];
+  const buren = (k, fn) => {
+    const i = k % nx;
+    const j = (k - i) / nx;
+    for (let dj = -1; dj <= 1; dj += 1) {
+      const jj = j + dj;
+      if (jj < 0 || jj >= ny) continue;
+      for (let di = -1; di <= 1; di += 1) {
+        const ii = i + di;
+        if ((di === 0 && dj === 0) || ii < 0 || ii >= nx) continue;
+        fn(jj * nx + ii);
+      }
+    }
+  };
+  for (let k = 0; k < z.length; k += 1) {
+    if (masker[k] !== 1 || !Number.isNaN(z[k])) continue;
+    let heeftBuur = false;
+    buren(k, (q) => {
+      if (!Number.isNaN(z[q])) heeftBuur = true;
+    });
+    if (heeftBuur) {
+      golf.push(k);
+      nieuw[k] = 1;
+    }
+  }
+  let aangevuld = 0;
+  while (golf.length > 0) {
+    const waarden = golf.map((k) => {
+      let s = 0;
+      let n = 0;
+      buren(k, (q) => {
+        if (!Number.isNaN(z[q])) {
+          s += z[q];
+          n += 1;
+        }
+      });
+      return n > 0 ? s / n : NaN;
+    });
+    golf.forEach((k, i) => {
+      z[k] = waarden[i];
+    });
+    aangevuld += golf.length;
+    const volgende = [];
+    for (const k of golf) {
+      buren(k, (q) => {
+        if (masker[q] === 1 && nieuw[q] === 0 && Number.isNaN(z[q])) {
+          nieuw[q] = 1;
+          volgende.push(q);
+        }
+      });
+    }
+    golf = volgende;
+  }
+  let leegOver = 0;
+  for (let k = 0; k < z.length; k += 1) if (masker[k] === 1 && Number.isNaN(z[k])) leegOver += 1;
+  return { aangevuld, leegOver };
+}
+
+/**
+ * Vlak z = a·u + b·v + c door de cellen (u, v ten opzichte van de rasteroorsprong),
+ * gewogen met het aantal punten per cel (kleinste kwadraten). Geeft null als de
+ * cellen op één lijn liggen.
+ */
+function fitVlakCellen(r, z, cellen) {
+  let sw = 0;
+  let su = 0;
+  let sv = 0;
+  let sz = 0;
+  for (const k of cellen) {
+    const n = r.aantal[k];
+    const i = k % r.nx;
+    const j = (k - i) / r.nx;
+    sw += n;
+    su += n * (i + 0.5) * r.cel;
+    sv += n * (j + 0.5) * r.cel;
+    sz += n * z[k];
+  }
+  if (sw === 0) return null;
+  const mu = su / sw;
+  const mv = sv / sw;
+  const mz = sz / sw;
+  let suu = 0;
+  let suv = 0;
+  let svv = 0;
+  let suz = 0;
+  let svz = 0;
+  for (const k of cellen) {
+    const n = r.aantal[k];
+    const i = k % r.nx;
+    const j = (k - i) / r.nx;
+    const du = (i + 0.5) * r.cel - mu;
+    const dv = (j + 0.5) * r.cel - mv;
+    const dz = z[k] - mz;
+    suu += n * du * du;
+    suv += n * du * dv;
+    svv += n * dv * dv;
+    suz += n * du * dz;
+    svz += n * dv * dz;
+  }
+  const det = suu * svv - suv * suv;
+  if (!(det > 1e-12 * Math.max(suu * svv, 1e-30))) return null;
+  const a = (suz * svv - svz * suv) / det;
+  const b = (svz * suu - suz * suv) / det;
+  return { a, b, c: mz - a * mu - b * mv };
+}
+
+function vlakHoogte(vlak, r, k) {
+  const i = k % r.nx;
+  const j = (k - i) / r.nx;
+  return vlak.a * (i + 0.5) * r.cel + vlak.b * (j + 0.5) * r.cel + vlak.c;
+}
+
+/** RMS-afwijking van de punten in de cellen ten opzichte van het vlak (puntniveau). */
+function rmsCellen(r, z, cellen, vlak) {
+  let s = 0;
+  let n = 0;
+  for (const k of cellen) {
+    const m = r.aantal[k];
+    if (m === 0) continue;
+    const binnenCel = Math.max(0, r.som2[k] - (r.som[k] * r.som[k]) / m);
+    const d = z[k] - vlakHoogte(vlak, r, k);
+    s += binnenCel + m * d * d;
+    n += m;
+  }
+  return n > 0 ? Math.sqrt(s / n) : 0;
+}
+
+/** Som van (z − vlak) × celoppervlak over de cellen binnen de omtrek boven de drempel. */
+function somVolume(r, z, masker, vlak, drempel) {
+  const opp = r.cel * r.cel;
+  let volume = 0;
+  let tel = 0;
+  let hoogste = 0;
+  for (let k = 0; k < z.length; k += 1) {
+    if (masker[k] !== 1 || Number.isNaN(z[k])) continue;
+    const d = z[k] - vlakHoogte(vlak, r, k);
+    if (d > drempel) {
+      volume += d * opp;
+      tel += 1;
+      if (d > hoogste) hoogste = d;
+    }
+  }
+  return { volume, oppervlak: tel * opp, hoogste };
+}
+
+/** Breedte van de band langs de binnenkant van de omtrek waarop het basisvlak wordt gefit. */
+export function bandBreedte(cel) {
+  return Math.max(3 * cel, 0.5);
+}
+
+/**
+ * Volume uit een raster binnen een omtrek.
+ * opties: { omtrek: [[u, v], ...] (wereldcoördinaten), basis: { soort: 'vlak' | 'horizontaal', hoogte },
+ *           drempel }
+ * Geeft { ok, fouten, waarschuwingen, volume, sigma, oppervlak, rms, helling (%), vlak: { a, b, c }
+ * (c als absolute hoogte bij de rasteroorsprong), aangevuld (fractie), cellenBinnen, randCellen,
+ * verworpen, dVcel, sigmaRms, hoogste }.
+ */
+export function scanVolume(r, { omtrek, basis = { soort: 'vlak' }, drempel = SCAN_DREMPEL } = {}) {
+  const nee = (tekst) => ({ ok: false, fouten: [tekst], waarschuwingen: [], volume: null, sigma: null });
+  if (!r || !(r.cel > 0) || !(r.nx > 0) || !(r.ny > 0)) return nee('Er is nog geen scan ingelezen.');
+  if (!Array.isArray(omtrek) || omtrek.length < 3) return nee('Zet ten minste drie punten rond de hoop.');
+  if (!(omtrekOppervlak(omtrek) > 0)) return nee('De omtrek heeft geen oppervlak. Zet de punten rond de hoop.');
+  const d = Number.isFinite(drempel) && drempel >= 0 ? drempel : SCAN_DREMPEL;
+  const masker = binnenMasker(r, omtrek);
+  let cellenBinnen = 0;
+  let gemetenBinnen = 0;
+  for (let k = 0; k < masker.length; k += 1) {
+    if (masker[k] !== 1) continue;
+    cellenBinnen += 1;
+    if (r.aantal[k] > 0) gemetenBinnen += 1;
+  }
+  if (cellenBinnen === 0) return nee('De omtrek is kleiner dan één cel. Zet de punten verder uit elkaar of kies een kleinere cel.');
+  if (gemetenBinnen === 0) return nee('Binnen de omtrek liggen geen punten van de scan.');
+  const z = celHoogtes(r);
+
+  // Basisvlak uit de band langs de rand (alleen gemeten cellen, niet aangevulde).
+  const band = bandBreedte(r.cel);
+  const randCellen = [];
+  for (let k = 0; k < masker.length; k += 1) {
+    if (masker[k] !== 1 || r.aantal[k] === 0) continue;
+    const i = k % r.nx;
+    const j = (k - i) / r.nx;
+    const u = r.u0 + (i + 0.5) * r.cel;
+    const v = r.v0 + (j + 0.5) * r.cel;
+    for (let s = 0; s < omtrek.length; s += 1) {
+      if (afstandTotLijnstuk(u, v, omtrek[s], omtrek[(s + 1) % omtrek.length]) <= band) {
+        randCellen.push(k);
+        break;
+      }
+    }
+  }
+  if (randCellen.length < 3) return nee('Te weinig punten langs de rand van de omtrek. Zet de omtrek iets ruimer, op de grond rond de hoop.');
+
+  let vlak;
+  let actief = randCellen;
+  if (basis && basis.soort === 'horizontaal') {
+    if (!Number.isFinite(basis.hoogte)) return nee('Vul de hoogte van het horizontale vlak in.');
+    vlak = { a: 0, b: 0, c: basis.hoogte - r.w0 };
+  } else {
+    vlak = fitVlakCellen(r, z, actief);
+    if (!vlak) return nee('De punten langs de rand liggen op één lijn; zo is geen basisvlak te bepalen. Maak de omtrek ruimer.');
+    for (let ronde = 0; ronde < 10; ronde += 1) {
+      let s = 0;
+      let n = 0;
+      for (const k of actief) {
+        const res = z[k] - vlakHoogte(vlak, r, k);
+        s += r.aantal[k] * res * res;
+        n += r.aantal[k];
+      }
+      const grens = Math.max(2 * Math.sqrt(s / n), 0.001);
+      const over = actief.filter((k) => Math.abs(z[k] - vlakHoogte(vlak, r, k)) <= grens);
+      if (over.length === actief.length || over.length < 3) break;
+      const nieuw = fitVlakCellen(r, z, over);
+      if (!nieuw) break;
+      actief = over;
+      vlak = nieuw;
+    }
+  }
+  const rms = rmsCellen(r, z, actief, vlak);
+
+  const { aangevuld, leegOver } = vulLeeg(z, masker, r.nx, r.ny);
+  const fijn = somVolume(r, z, masker, vlak, d);
+
+  // Invloed van de celgrootte: hetzelfde met cellen van dubbele grootte.
+  const grof = verdubbelCel(r);
+  const maskerGrof = binnenMasker(grof, omtrek);
+  const zGrof = celHoogtes(grof);
+  vulLeeg(zGrof, maskerGrof, grof.nx, grof.ny);
+  const vlakGrof = { a: vlak.a, b: vlak.b, c: vlak.c };
+  const grofVolume = somVolume(grof, zGrof, maskerGrof, vlakGrof, d).volume;
+  const dVcel = Math.abs(fijn.volume - grofVolume);
+
+  const sigmaRms = fijn.oppervlak * rms;
+  const sigma = Math.sqrt(sigmaRms ** 2 + dVcel ** 2);
+  const waarschuwingen = [];
+  const fractie = aangevuld / cellenBinnen;
+  if (fractie > MAX_AANGEVULD) {
+    waarschuwingen.push(`${formatGetal(fractie * 100, 0)}% van de cellen binnen de omtrek had geen punten en is aangevuld. Kies een grotere cel of controleer de scan.`);
+  }
+  if (leegOver > 0) waarschuwingen.push(`${leegOver} cel(len) binnen de omtrek konden niet worden aangevuld en tellen niet mee.`);
+  if (fijn.volume === 0) waarschuwingen.push('Binnen de omtrek ligt niets boven het basisvlak. Staat de juiste as omhoog?');
+  return {
+    ok: true,
+    fouten: [],
+    waarschuwingen,
+    volume: fijn.volume,
+    sigma,
+    oppervlak: fijn.oppervlak,
+    omtrekOppervlak: omtrekOppervlak(omtrek),
+    hoogste: fijn.hoogste,
+    rms,
+    helling: Math.hypot(vlak.a, vlak.b) * 100,
+    vlak: { a: vlak.a, b: vlak.b, c: vlak.c + r.w0 },
+    aangevuld: fractie,
+    cellenBinnen,
+    randCellen: randCellen.length,
+    verworpen: randCellen.length - actief.length,
+    dVcel,
+    sigmaRms,
+  };
+}
+
+/** Rechthoek om het hele raster, als omtrek "rondom alles". */
+export function omtrekRondom(r) {
+  const u1 = r.u0 + r.nx * r.cel;
+  const v1 = r.v0 + r.ny * r.cel;
+  return [[r.u0, r.v0], [u1, r.v0], [u1, v1], [r.u0, v1]];
+}
+
+/** Korte beschrijving voor CSV en rapport: "scan: hoop.las, cel 0,10 m". */
+export function scanTekst(scan) {
+  return `scan: ${scanDetail(scan)}`;
+}
+
+/** Bestandsnaam en celgrootte van een scan, bijvoorbeeld "hoop.las, cel 0,10 m". */
+export function scanDetail(scan) {
+  const naam = scan && typeof scan.bestand === 'string' && scan.bestand ? scan.bestand : 'scanbestand';
+  return scan && Number.isFinite(scan.cel) ? `${naam}, cel ${formatGetal(scan.cel, scan.cel < 0.01 ? 3 : 2)} m` : naam;
 }
 
 // ---------------------------------------------------------------------------
@@ -693,16 +1222,16 @@ export function matenTekst(vorm, maten, bronnen = null) {
 // Back-up controleren
 // ---------------------------------------------------------------------------
 
-export const BACKUP_FORMAAT = 2;
+export const BACKUP_FORMAAT = 3;
 const MAX = {
   projecten: 2000, hopen: 50000, materialen: 500, naam: 200, tekst: 5000, id: 100,
-  fotos: 5000, fotoTekens: 20_000_000, fotoPixels: 8192, hoeken: 50,
+  fotos: 5000, fotoTekens: 20_000_000, fotoPixels: 8192, hoeken: 50, omtrek: 500, coord: 1e9,
 };
 const FOTO_TYPES = ['image/jpeg', 'image/png'];
 
 /**
  * Controleert een ingelezen back-up en geeft een schone kopie terug met alleen
- * bekende velden. Leest formaat 1 (fase 1) en 2 (met foto's en metingen).
+ * bekende velden. Leest formaat 1 (fase 1), 2 (met foto's en metingen) en 3 (met scans).
  * Geeft { ok, fouten: [tekst], waarschuwingen: [tekst], data }.
  */
 export function controleerBackup(invoer) {
@@ -711,8 +1240,8 @@ export function controleerBackup(invoer) {
   const nee = (tekst) => ({ ok: false, fouten: [tekst], waarschuwingen, data: null });
   if (!invoer || typeof invoer !== 'object' || Array.isArray(invoer)) return nee('Dit is geen Hoopmeter-back-up.');
   if (invoer.app !== 'hoopmeter') return nee('Dit is geen Hoopmeter-back-up.');
-  if (invoer.formaat !== 1 && invoer.formaat !== 2) {
-    return nee(`Deze back-up heeft formaat ${String(invoer.formaat).slice(0, 10)}; deze versie van de app leest formaat 1 en ${BACKUP_FORMAAT}.`);
+  if (![1, 2, 3].includes(invoer.formaat)) {
+    return nee(`Deze back-up heeft formaat ${String(invoer.formaat).slice(0, 10)}; deze versie van de app leest formaat 1 tot en met ${BACKUP_FORMAAT}.`);
   }
   for (const lijst of ['projecten', 'hopen', 'materialen']) {
     if (!Array.isArray(invoer[lijst])) return nee(`Het onderdeel "${lijst}" ontbreekt of is ongeldig.`);
@@ -725,10 +1254,10 @@ export function controleerBackup(invoer) {
   const datum = (w) => (typeof w === 'string' && /^\d{4}-\d{2}-\d{2}/.test(w) ? w.slice(0, 30) : '');
   const obj = (w) => (w && typeof w === 'object' && !Array.isArray(w) ? w : null);
 
-  // Foto's (alleen in formaat 2). Een ongeldige foto wordt overgeslagen.
+  // Foto's en hoogtekaarten (vanaf formaat 2). Een ongeldige foto wordt overgeslagen.
   const fotos = [];
   const fotoMaten = new Map();
-  const fotoLijst = invoer.formaat === 2 && Array.isArray(invoer.fotos) ? invoer.fotos : [];
+  const fotoLijst = invoer.formaat >= 2 && Array.isArray(invoer.fotos) ? invoer.fotos : [];
   if (fotoLijst.length > MAX.fotos) return nee("Te veel foto's in de back-up.");
   let fotosOvergeslagen = 0;
   for (const f of fotoLijst) {
@@ -841,6 +1370,7 @@ export function controleerBackup(invoer) {
         hoeken,
       };
     }
+    const scan = scanUitBackup(obj(h.scan), { tekst, getal, datum, obj, fotoMaten, gebruikteFotos });
     let gps = null;
     if (h.gps && typeof h.gps === 'object') {
       const lat = getal(h.gps.lat);
@@ -866,6 +1396,8 @@ export function controleerBackup(invoer) {
       maatSigma,
       foto,
       kantel,
+      scan,
+      volumeBron: h.volumeBron === 'scan' && scan && scan.uitkomst ? 'scan' : 'vorm',
       meetOnzekerheid: binnen(nietNegatief(getal(h.meetOnzekerheid)), 10),
       vormAfwijking: binnen(nietNegatief(getal(h.vormAfwijking)), 1),
       volgorde: getal(h.volgorde) ?? i,
@@ -898,6 +1430,62 @@ export function controleerBackup(invoer) {
   // Alleen foto's bewaren die bij een hoop horen.
   const nodig = fotos.filter((f) => gebruikteFotos.has(f.id));
   return { ok: true, fouten: [], waarschuwingen, data: { projecten, hopen, materialen, instellingen, fotos: nodig } };
+}
+
+/** Scangegevens uit een back-up: alleen bekende velden met redelijke waarden. */
+function scanUitBackup(sIn, { tekst, getal, datum, obj, fotoMaten, gebruikteFotos }) {
+  if (!sIn) return null;
+  const coord = (w) => (w !== null && Math.abs(w) < MAX.coord ? w : null);
+  const omtrek = (Array.isArray(sIn.omtrek) ? sIn.omtrek : [])
+    .slice(0, MAX.omtrek)
+    .map((pt) => (Array.isArray(pt) && pt.length === 2 ? [coord(getal(pt[0])), coord(getal(pt[1]))] : null))
+    .filter((pt) => pt && pt[0] !== null && pt[1] !== null);
+  const bIn = obj(sIn.basis) || {};
+  const uIn = obj(sIn.uitkomst);
+  let uitkomst = null;
+  if (uIn) {
+    const volume = binnen(nietNegatief(getal(uIn.volume)), MAX.coord);
+    const sigma = binnen(nietNegatief(getal(uIn.sigma)), MAX.coord);
+    if (volume !== null && sigma !== null) {
+      const vIn = obj(uIn.vlak) || {};
+      uitkomst = {
+        volume,
+        sigma,
+        oppervlak: binnen(nietNegatief(getal(uIn.oppervlak)), MAX.coord),
+        rms: binnen(nietNegatief(getal(uIn.rms)), 1000),
+        helling: binnen(nietNegatief(getal(uIn.helling)), 1e6),
+        aangevuld: binnen(nietNegatief(getal(uIn.aangevuld)), 1),
+        cellenBinnen: Number.isInteger(uIn.cellenBinnen) && uIn.cellenBinnen >= 0 ? uIn.cellenBinnen : null,
+        dVcel: binnen(nietNegatief(getal(uIn.dVcel)), MAX.coord),
+        sigmaRms: binnen(nietNegatief(getal(uIn.sigmaRms)), MAX.coord),
+        vlak: { a: coord(getal(vIn.a)), b: coord(getal(vIn.b)), c: coord(getal(vIn.c)) },
+      };
+    }
+  }
+  let kaartId = null;
+  if (fotoMaten.has(sIn.kaartId) && !gebruikteFotos.has(sIn.kaartId)) {
+    kaartId = sIn.kaartId;
+    gebruikteFotos.add(kaartId);
+  }
+  const punten = getal(sIn.punten);
+  const grootte = getal(sIn.grootte);
+  return {
+    bestand: tekst(sIn.bestand, MAX.naam),
+    grootte: grootte !== null && Number.isInteger(grootte) && grootte >= 0 ? grootte : null,
+    formaat: tekst(sIn.formaat, MAX.naam),
+    punten: punten !== null && Number.isInteger(punten) && punten >= 0 ? punten : null,
+    datum: datum(sIn.datum),
+    as: [0, 1, 2].includes(sIn.as) ? sIn.as : 2,
+    omgekeerd: sIn.omgekeerd === true,
+    schaal: binnen(positief(getal(sIn.schaal)), 1e6) ?? 1,
+    cel: binnen(positief(getal(sIn.cel)), 1000),
+    celAuto: sIn.celAuto === true,
+    omtrek: omtrek.length >= 3 ? omtrek : [],
+    basis: { soort: bIn.soort === 'horizontaal' ? 'horizontaal' : 'vlak', hoogte: coord(getal(bIn.hoogte)) },
+    drempel: binnen(nietNegatief(getal(sIn.drempel)), 10) ?? SCAN_DREMPEL,
+    uitkomst,
+    kaartId,
+  };
 }
 
 function positief(w) {

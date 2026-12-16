@@ -8,8 +8,9 @@ import * as rapport from './rapport.js';
 import { getalVeld, knop, tekstVeld, veldId } from './velden.js';
 import { bouwFotoScherm, fotoVoorRapport } from './foto.js';
 import { bouwKantelScherm } from './kantel.js';
+import { bouwScanScherm, kaartVoorRapport } from './scan.js';
 
-const APP_VERSIE = '2.0.0';
+const APP_VERSIE = '3.0.0';
 
 const $ = (id) => document.getElementById(id);
 const inhoud = $('inhoud');
@@ -210,6 +211,7 @@ function leesRoute() {
   if (soort === 'project' && a) return { scherm: 'project', id: a };
   if (soort === 'hoop' && a && b === 'foto') return { scherm: 'foto', id: a };
   if (soort === 'hoop' && a && b === 'kantel') return { scherm: 'kantel', id: a };
+  if (soort === 'hoop' && a && b === 'scan') return { scherm: 'scan', id: a };
   if (soort === 'hoop' && a) return { scherm: 'hoop', id: a };
   if (soort === 'materialen') return { scherm: 'materialen' };
   if (soort === 'meer') return { scherm: 'meer' };
@@ -223,6 +225,7 @@ const pad = {
   hoop: (id) => `#/hoop/${encodeURIComponent(id)}`,
   foto: (id) => `#/hoop/${encodeURIComponent(id)}/foto`,
   kantel: (id) => `#/hoop/${encodeURIComponent(id)}/kantel`,
+  scan: (id) => `#/hoop/${encodeURIComponent(id)}/scan`,
   rapport: (soort, id) => `#/rapport/${soort}/${encodeURIComponent(id)}`,
 };
 
@@ -253,6 +256,7 @@ const SCHERMEN = {
   hoop: schermHoop,
   foto: schermFoto,
   kantel: schermKantel,
+  scan: schermScan,
   materialen: schermMaterialen,
   meer: schermMeer,
   rapport: schermRapport,
@@ -502,12 +506,7 @@ async function dupliceerProject(project, hopen) {
     gewijzigd: nu(),
   }));
   const fotos = [];
-  for (const h of kopieHopen) {
-    if (!h.foto) continue;
-    const f = await db.kopieVanFoto(h.foto.fotoId);
-    if (f) fotos.push(f);
-    h.foto = f ? { ...h.foto, fotoId: f.id } : null;
-  }
+  for (const h of kopieHopen) fotos.push(...(await kopieerAfbeeldingen(h)));
   await db.bewaarProjectMetHopen(kopie, kopieHopen, fotos);
   meld(`Project gedupliceerd als "${kopie.naam}".`);
   ga(pad.project(kopie.id));
@@ -631,6 +630,68 @@ async function schermHoop({ id }) {
   bouwMaten();
   ververs();
 
+  // --- volume uit: vorm en maten, of een scan ---
+  const scanDoos = el('div', { class: 'scan-samenvatting', 'data-test': 'scan-samenvatting' });
+  const s = hoop.scan;
+  if (s && s.uitkomst) {
+    const kaart = await kaartVoorRapport({ ...hoop, volumeBron: 'scan' });
+    scanDoos.append(
+      el('p', { class: 'scan-bestand' }, s.bestand || 'scan'),
+      el('dl', { class: 'gegevens' },
+        Number.isFinite(s.punten) ? [el('dt', {}, 'Punten'), el('dd', {}, s.punten.toLocaleString('nl-NL'))] : null,
+        s.datum ? [el('dt', {}, 'Ingelezen'), el('dd', {}, core.formatDatum(s.datum))] : null,
+        Number.isFinite(s.cel) ? [el('dt', {}, 'Celgrootte'), el('dd', {}, `${core.formatGetal(s.cel, s.cel < 0.01 ? 3 : 2)} m`)] : null,
+      ),
+      kaart ? el('img', { class: 'scan-kaart-klein', src: kaart.src, width: String(kaart.breedte), height: String(kaart.hoogte), alt: 'Hoogtekaart van de scan met de omtrek' }) : null,
+      el('a', { class: 'knop knop-secundair knop-breed', href: pad.scan(hoop.id), 'data-actie': 'scan-importeren' }, icoon('upload'), 'Opnieuw importeren'),
+    );
+  } else {
+    scanDoos.append(
+      el('p', { class: 'uitleg' }, 'Nog geen scan. Scan de hoop met een LiDAR-scan-app, exporteer als LAS, PLY of XYZ naar Bestanden en importeer het bestand hier.'),
+      el('a', { class: 'knop knop-primair knop-breed', href: pad.scan(hoop.id), 'data-actie': 'scan-importeren' }, icoon('upload'), 'Scan importeren'),
+    );
+  }
+  const gebiedVorm = el('div', { class: 'gebied-vorm' }, el('h2', { class: 'kop' }, 'Vorm'), vormen);
+  const gebiedSchets = el('div', { class: 'gebied-schets' }, schetsDoos);
+  const gebiedMaten = el('div', { class: 'gebied-maten' }, el('h2', { class: 'kop' }, 'Maten'), vormUitleg, matenDoos,
+    el('div', { class: 'knoppen knoppen-2 meet-knoppen' },
+      el('a', { class: 'knop knop-secundair knop-breed', href: pad.foto(hoop.id), 'data-actie': 'meten-foto' }, icoon('camera'), 'Meten met foto'),
+      el('a', { class: 'knop knop-secundair knop-breed', href: pad.kantel(hoop.id), 'data-actie': 'meten-kantel' }, icoon('hoek'), 'Hoogte meten met kantelsensor'),
+    ));
+  const gebiedScan = el('div', { class: 'gebied-scan' }, el('h2', { class: 'kop' }, 'Scan'), scanDoos);
+  const hoopRaster = el('div', { class: 'hoop-raster' },
+    gebiedVorm, gebiedSchets, gebiedMaten, gebiedScan,
+    el('div', { class: 'gebied-resultaat' }, resultaatDoos, status),
+  );
+  const bronKnoppen = [['vorm', 'Vorm en maten'], ['scan', 'Scan']].map(([waarde, tekst]) => el('button', {
+    type: 'button',
+    class: 'segment',
+    'data-test': `volume-uit-${waarde}`,
+    'aria-pressed': 'false',
+    onclick: () => {
+      if ((hoop.volumeBron === 'scan' ? 'scan' : 'vorm') === waarde) return;
+      hoop.volumeBron = waarde;
+      toonBronKeuze();
+      ververs();
+      opslaan();
+    },
+  }, tekst));
+  const bronKeuze = el('div', { class: 'veld volume-uit' },
+    el('span', { class: 'veld-label', id: 'volume-uit-label' }, 'Volume uit'),
+    el('div', { class: 'segmenten', role: 'group', 'aria-labelledby': 'volume-uit-label' }, bronKnoppen),
+  );
+  let marge = null; // marge-instellingen gelden alleen voor vorm en maten
+  const toonBronKeuze = () => {
+    const scan = hoop.volumeBron === 'scan';
+    bronKnoppen.forEach((k, i) => k.setAttribute('aria-pressed', String((i === 1) === scan)));
+    gebiedVorm.hidden = scan;
+    gebiedSchets.hidden = scan;
+    gebiedMaten.hidden = scan;
+    gebiedScan.hidden = !scan;
+    hoopRaster.classList.toggle('met-scan', scan);
+    if (marge) marge.hidden = scan;
+  };
+
   // --- materiaal en dichtheid ---
   const materiaalId = veldId();
   const keuze = el('select', { id: materiaalId, 'data-test': 'materiaal' },
@@ -740,7 +801,7 @@ async function schermHoop({ id }) {
   });
 
   // --- marge-instellingen ---
-  const marge = el('details', { class: 'uitklap' },
+  marge = el('details', { class: 'uitklap' },
     el('summary', {}, 'Marge-instellingen'),
     el('div', { class: 'uitklap-inhoud' },
       el('p', { class: 'uitleg' }, 'Hoe nauwkeurig heb je gemeten? Dit bepaalt de marge van deze hoop.'),
@@ -775,17 +836,11 @@ async function schermHoop({ id }) {
     ),
   );
 
+  toonBronKeuze();
+
   return el('div', {},
-    el('div', { class: 'hoop-raster' },
-      el('div', { class: 'gebied-vorm' }, el('h2', { class: 'kop' }, 'Vorm'), vormen),
-      el('div', { class: 'gebied-schets' }, schetsDoos),
-      el('div', { class: 'gebied-maten' }, el('h2', { class: 'kop' }, 'Maten'), vormUitleg, matenDoos,
-        el('div', { class: 'knoppen knoppen-2 meet-knoppen' },
-          el('a', { class: 'knop knop-secundair knop-breed', href: pad.foto(hoop.id), 'data-actie': 'meten-foto' }, icoon('camera'), 'Meten met foto'),
-          el('a', { class: 'knop knop-secundair knop-breed', href: pad.kantel(hoop.id), 'data-actie': 'meten-kantel' }, icoon('hoek'), 'Hoogte meten met kantelsensor'),
-        )),
-      el('div', { class: 'gebied-resultaat' }, resultaatDoos, status),
-    ),
+    bronKeuze,
+    hoopRaster,
     el('h2', { class: 'kop' }, 'Materiaal'),
     el('div', { class: 'vlak' },
       el('label', { class: 'veld', for: materiaalId }, el('span', { class: 'veld-label' }, 'Materiaal'), keuze),
@@ -825,9 +880,12 @@ function vulResultaat(doos, hoop) {
   const delen = [el('div', { class: 'resultaat-label' }, 'Volume (schatting)')];
   if (r.volume === null) {
     const heeftFouten = Object.keys(r.fouten || {}).length > 0;
+    const tekst = hoop.volumeBron === 'scan'
+      ? 'Importeer een scan om het volume te zien.'
+      : heeftFouten ? 'Controleer de maten met een rode melding.' : 'Vul alle maten in om het volume te zien.';
     delen.push(
       el('div', { class: 'resultaat-getal', 'data-test': 'volume' }, '–', el('span', { class: 'eenh' }, ' m³')),
-      el('p', { class: 'resultaat-noot' }, heeftFouten ? 'Controleer de maten met een rode melding.' : 'Vul alle maten in om het volume te zien.'),
+      el('p', { class: 'resultaat-noot' }, tekst),
     );
     doos.replaceChildren(...delen);
     return;
@@ -845,11 +903,30 @@ function vulResultaat(doos, hoop) {
     delen.push(el('p', { class: 'resultaat-noot' }, 'Kies een materiaal of vul een dichtheid in om het gewicht te zien.'));
   }
   for (const w of r.waarschuwingen || []) delen.push(el('p', { class: 'waarschuwing' }, w));
+  const code = core.methodeCode(hoop);
   delen.push(el('p', { class: 'resultaat-noot' },
-    core.methodeCode(hoop) === 'A'
+    code === 'D'
+      ? `Schatting uit de scan (${core.scanDetail(hoop.scan)}). Marge uit de afwijking van de grond ten opzichte van het basisvlak en de invloed van de celgrootte.`
+      : code === 'A'
       ? `Schatting op basis van de gekozen vorm. Marge met ± ${core.formatInvoer(r.meetOnzekerheid)} m per maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`
       : `Schatting op basis van de gekozen vorm. Marge met de eigen marge van gemeten maten (foto of kantelsensor), ± ${core.formatInvoer(r.meetOnzekerheid)} m per zelf ingevulde maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`));
   doos.replaceChildren(...delen);
+}
+
+/** Kopieert de foto en de hoogtekaart van een (gekopieerde) hoop en zet de nieuwe sleutels erin. */
+async function kopieerAfbeeldingen(h) {
+  const nieuwe = [];
+  if (h.foto) {
+    const f = h.foto.fotoId ? await db.kopieVanFoto(h.foto.fotoId) : null;
+    if (f) nieuwe.push(f);
+    h.foto = f ? { ...h.foto, fotoId: f.id } : null;
+  }
+  if (h.scan) {
+    const k = h.scan.kaartId ? await db.kopieVanFoto(h.scan.kaartId) : null;
+    if (k) nieuwe.push(k);
+    h.scan = { ...h.scan, kaartId: k ? k.id : null };
+  }
+  return nieuwe;
 }
 
 async function dupliceerHoop(hoop) {
@@ -863,14 +940,7 @@ async function dupliceerHoop(hoop) {
     aangemaakt: nu(),
     gewijzigd: nu(),
   };
-  const fotoKopie = kopie.foto ? await db.kopieVanFoto(kopie.foto.fotoId) : null;
-  if (fotoKopie) {
-    kopie.foto = { ...kopie.foto, fotoId: fotoKopie.id };
-    await db.bewaarHoopMetFoto(kopie, fotoKopie);
-  } else {
-    kopie.foto = null;
-    await db.bewaar('hopen', kopie);
-  }
+  await db.bewaarHoopMetFotos(kopie, await kopieerAfbeeldingen(kopie));
   meld(`Hoop gedupliceerd als "${kopie.naam}".`);
   ga(pad.hoop(kopie.id));
 }
@@ -966,6 +1036,29 @@ async function schermKantel({ id }) {
   };
   const { element, opruimen } = bouwKantelScherm(hoop, hulp);
   const deel = el('div', {}, meetKop(hoop), element, status);
+  deel.opruimen = opruimen;
+  return deel;
+}
+
+async function schermScan({ id }) {
+  const hoop = await laadHoopVoorMeting(id);
+  if (!hoop) return null;
+  zetBalk('Scan importeren', pad.hoop(hoop.id));
+  const status = el('p', { class: 'opgeslagen', 'aria-live': 'polite' });
+  const hulp = {
+    ...meetHulp(hoop, status),
+    bewaarMetKaart: async (record, oudeKaartId) => {
+      if (staat.opslaan?.object === hoop) {
+        staat.opslaan = null;
+        clearTimeout(staat.opslaanTimer);
+      }
+      hoop.gewijzigd = nu();
+      await db.bewaarHoopMetFotos(hoop, record ? [record] : [], oudeKaartId ? [oudeKaartId] : []);
+      vraagBlijvendeOpslagEenmaal();
+    },
+  };
+  const { element, opruimen } = bouwScanScherm(hoop, hulp);
+  const deel = el('div', {}, el('p', { class: 'uitleg meet-kop' }, hoop.naam), element, status);
   deel.opruimen = opruimen;
   return deel;
 }
@@ -1318,11 +1411,17 @@ async function schermRapport({ soort, id }) {
   const gemaakt = new Date();
   const perHoop = soort === 'hoop';
   const fotos = {};
+  const kaarten = {};
   for (const h of hopen) {
-    const f = await fotoVoorRapport(h);
-    if (f) fotos[h.id] = f;
+    if (core.methodeCode(h) === 'D') {
+      const k = await kaartVoorRapport(h);
+      if (k) kaarten[h.id] = k;
+    } else {
+      const f = await fotoVoorRapport(h);
+      if (f) fotos[h.id] = f;
+    }
   }
-  const artikel = rapport.maakRapport({ project, hopen, instellingen: staat.instellingen, gemaakt, perHoop, fotos });
+  const artikel = rapport.maakRapport({ project, hopen, instellingen: staat.instellingen, gemaakt, perHoop, fotos, kaarten });
   const basisnaam = perHoop ? `${project.naam} ${hopen[0].naam}` : project.naam;
   const titel = perHoop ? `Rapport ${hopen[0].naam}` : `Rapport ${project.naam}`;
   const csv = rapport.maakBestand(

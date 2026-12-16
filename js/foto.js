@@ -1,18 +1,16 @@
 // Hoopmeter – methode B: maten uit een foto met een referentie van bekende lengte.
-// Bediening met pointer events: tikken zet het volgende punt, een punt slepen
-// verplaatst het, slepen op de foto schuift, twee vingers zoomen en schuiven.
+// Het zoomen, schuiven en slepen zit in zoomvlak.js: tikken zet het volgende punt,
+// een punt slepen verplaatst het, twee vingers zoomen en schuiven.
 // Alle punten staan in fotopixels, met per punt de klikonzekerheid s.
 
 import * as core from './core.js';
 import * as db from './db.js';
 import { el, icoon } from './dom.js';
 import { getalVeld, knop, veldId } from './velden.js';
+import { maakZoomvlak } from './zoomvlak.js';
 
 const MAX_ZIJDE = 2048; // langste zijde van de bewaarde foto
 const MAX_SCHAAL = 8; // schermpixels per fotopixel
-const RAAK_VINGER = 28; // zo dichtbij moet je een punt aanraken om het te slepen
-const RAAK_MUIS = 14;
-const LOEP_STRAAL = 62;
 const KLEUR = { ref: '#F2B705', basis: '#2EC4F1', top: '#FF5C7A', boven: '#4BD68A', donker: '#14212B', licht: '#FFFFFF' };
 
 const STAPPEN = [
@@ -188,52 +186,13 @@ export async function bouwFotoScherm(hoop, hulp) {
   const stappen = () => STAPPEN.filter((s) => s.groep !== 'boven' || core.fotoBovenSleutel(hoop.vorm, foto.basisMaat));
   const volgende = () => stappen().find((s) => !foto.punten[s.naam]) || null;
 
-  // --- canvas ---
-  const venster = el('div', { class: 'foto-venster' });
-  const canvas = el('canvas', { class: 'foto-canvas', 'data-test': 'foto-canvas', role: 'img', 'aria-label': 'Foto van de hoop. Tik om punten te zetten, sleep om ze te verplaatsen.' });
-  venster.append(canvas);
-  const ctx = canvas.getContext('2d');
-  const view = { schaal: 1, x: 0, y: 0 };
-  let cssB = 0;
-  let cssH = 0;
-  let dpr = 1;
-  let passendSchaal = 1;
-  let passendStand = true;
-  let loep = null;
-
-  const naarFoto = (p) => ({ x: (p.x - view.x) / view.schaal, y: (p.y - view.y) / view.schaal });
-  const naarScherm = (p) => ({ x: view.x + p.x * view.schaal, y: view.y + p.y * view.schaal });
-  const klikS = () => Math.round(Math.max(0.5, core.KLIK_SCHERMPIXELS / view.schaal) * 100) / 100;
-  const begrensSchaal = (s) => Math.min(MAX_SCHAAL, Math.max(passendSchaal * 0.5, s));
-
-  const begrens = () => {
-    const marge = 48;
-    const b = W * view.schaal;
-    const h = H * view.schaal;
-    view.x = Math.min(cssB - marge, Math.max(marge - b, view.x));
-    view.y = Math.min(cssH - marge, Math.max(marge - h, view.y));
+  // --- zoomvlak met de foto ---
+  const klikS = (schaal) => Math.round(Math.max(0.5, core.KLIK_SCHERMPIXELS / schaal) * 100) / 100;
+  const herstel = (snapshot) => {
+    foto.punten = JSON.parse(snapshot);
   };
 
-  const zetPassend = () => {
-    passendSchaal = Math.min(cssB / W, cssH / H);
-    view.schaal = passendSchaal;
-    view.x = (cssB - W * view.schaal) / 2;
-    view.y = (cssH - H * view.schaal) / 2;
-    passendStand = true;
-  };
-
-  const zoom = (factor, cx = cssB / 2, cy = cssH / 2) => {
-    const nieuw = begrensSchaal(view.schaal * factor);
-    const f = nieuw / view.schaal;
-    view.x = cx - (cx - view.x) * f;
-    view.y = cy - (cy - view.y) * f;
-    view.schaal = nieuw;
-    passendStand = false;
-    begrens();
-    teken();
-  };
-
-  function lijn(a, b, kleur, gestreept = false) {
+  function lijn(ctx, naarScherm, a, b, kleur, gestreept = false) {
     const p = naarScherm(a);
     const q = naarScherm(b);
     ctx.save();
@@ -251,7 +210,7 @@ export async function bouwFotoScherm(hoop, hulp) {
     ctx.restore();
   }
 
-  function stip(pt, kleur, label, actief, links = false) {
+  function stip(ctx, naarScherm, pt, kleur, label, actief, links = false) {
     const p = naarScherm(pt);
     const r = actief ? 11 : 8;
     ctx.beginPath();
@@ -276,249 +235,54 @@ export async function bouwFotoScherm(hoop, hulp) {
     ctx.fillText(label, lx, p.y - r);
   }
 
-  function tekenLoep() {
-    const R = LOEP_STRAAL;
-    let cx = 12 + R;
-    const cy = 12 + R;
-    if (loep.scherm.x < 2 * R + 48 && loep.scherm.y < 2 * R + 48) cx = cssB - 12 - R;
-    const L = Math.max(view.schaal * 3, 1.5);
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, R, 0, 2 * Math.PI);
-    ctx.clip();
-    ctx.fillStyle = '#000';
-    ctx.fillRect(cx - R, cy - R, 2 * R, 2 * R);
-    ctx.setTransform(dpr * L, 0, 0, dpr * L, dpr * (cx - loep.punt.x * L), dpr * (cy - loep.punt.y * L));
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(img, 0, 0);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    for (const [kleur, breedte] of [[KLEUR.donker, 3], [KLEUR.licht, 1.5]]) {
-      ctx.strokeStyle = kleur;
-      ctx.lineWidth = breedte;
-      ctx.beginPath();
-      ctx.moveTo(cx - R, cy); ctx.lineTo(cx - 6, cy);
-      ctx.moveTo(cx + 6, cy); ctx.lineTo(cx + R, cy);
-      ctx.moveTo(cx, cy - R); ctx.lineTo(cx, cy - 6);
-      ctx.moveTo(cx, cy + 6); ctx.lineTo(cx, cy + R);
-      ctx.stroke();
-    }
-    ctx.restore();
-    ctx.beginPath();
-    ctx.arc(cx, cy, R, 0, 2 * Math.PI);
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = KLEUR.licht;
-    ctx.stroke();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = KLEUR.donker;
-    ctx.stroke();
-  }
-
-  function teken() {
-    if (!cssB || !cssH) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(dpr * view.schaal, 0, 0, dpr * view.schaal, dpr * view.x, dpr * view.y);
-    ctx.imageSmoothingEnabled = view.schaal < 2;
-    ctx.drawImage(img, 0, 0);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const P = foto.punten;
-    if (P.refA && P.refB) lijn(P.refA, P.refB, KLEUR.ref);
-    if (P.basisA && P.basisB) lijn(P.basisA, P.basisB, KLEUR.basis);
-    if (P.bovenA && P.bovenB && core.fotoBovenSleutel(hoop.vorm, foto.basisMaat)) lijn(P.bovenA, P.bovenB, KLEUR.boven);
-    if (P.top && P.basisA && P.basisB) {
-      const a = P.basisA;
-      const dx = P.basisB.x - a.x;
-      const dy = P.basisB.y - a.y;
-      const l2 = dx * dx + dy * dy;
-      const u = l2 ? ((P.top.x - a.x) * dx + (P.top.y - a.y) * dy) / l2 : 0;
-      lijn(P.top, { x: a.x + u * dx, y: a.y + u * dy }, KLEUR.top, true);
-    }
-    const actief = gebaar && gebaar.soort === 'punt' ? gebaar.naam : null;
-    for (const s of stappen()) {
-      if (P[s.naam]) stip(P[s.naam], KLEUR[s.groep], s.label, s.naam === actief, s.groep === 'basis');
-    }
-    if (loep) tekenLoep();
-    canvas.dataset.schaal = String(view.schaal);
-    canvas.dataset.x = String(view.x);
-    canvas.dataset.y = String(view.y);
-  }
-
-  function pasGrootteAan() {
-    const r = venster.getBoundingClientRect();
-    const b = Math.round(r.width);
-    const h = Math.round(r.height);
-    if (b < 2 || h < 2) return;
-    const midden = cssB ? naarFoto({ x: cssB / 2, y: cssH / 2 }) : null;
-    cssB = b;
-    cssH = h;
-    dpr = Math.min(window.devicePixelRatio || 1, 3);
-    canvas.width = Math.round(b * dpr);
-    canvas.height = Math.round(h * dpr);
-    passendSchaal = Math.min(cssB / W, cssH / H);
-    if (passendStand || !midden) {
-      zetPassend();
-    } else {
-      view.x = cssB / 2 - midden.x * view.schaal;
-      view.y = cssH / 2 - midden.y * view.schaal;
-      begrens();
-    }
-    teken();
-  }
-
-  let waarnemer = null;
-  if (typeof ResizeObserver === 'function') {
-    waarnemer = new ResizeObserver(() => pasGrootteAan());
-    waarnemer.observe(venster);
-  }
-  window.addEventListener('resize', pasGrootteAan);
-  requestAnimationFrame(pasGrootteAan);
-
-  // --- bediening met vinger, pen of muis ---
-  const wijzers = new Map();
-  let gebaar = null;
-  const pos = (e) => {
-    const r = canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
-  };
-
-  function puntBij(p, soort) {
-    let beste = null;
-    let afst = soort === 'mouse' ? RAAK_MUIS : RAAK_VINGER;
-    for (const s of stappen()) {
-      const pt = foto.punten[s.naam];
-      if (!pt) continue;
-      const q = naarScherm(pt);
-      const d = Math.hypot(q.x - p.x, q.y - p.y);
-      if (d <= afst) {
-        afst = d;
-        beste = s.naam;
+  const vlak = maakZoomvlak({
+    bron: img,
+    breedte: W,
+    hoogte: H,
+    maxSchaal: MAX_SCHAAL,
+    testNaam: 'foto-canvas',
+    ariaLabel: 'Foto van de hoop. Tik om punten te zetten, sleep om ze te verplaatsen.',
+    punten: () => stappen().filter((s) => foto.punten[s.naam]).map((s) => ({ naam: s.naam, ...foto.punten[s.naam] })),
+    tekenBovenop: (ctx, { naarScherm, actief }) => {
+      const P = foto.punten;
+      if (P.refA && P.refB) lijn(ctx, naarScherm, P.refA, P.refB, KLEUR.ref);
+      if (P.basisA && P.basisB) lijn(ctx, naarScherm, P.basisA, P.basisB, KLEUR.basis);
+      if (P.bovenA && P.bovenB && core.fotoBovenSleutel(hoop.vorm, foto.basisMaat)) lijn(ctx, naarScherm, P.bovenA, P.bovenB, KLEUR.boven);
+      if (P.top && P.basisA && P.basisB) {
+        const a = P.basisA;
+        const dx = P.basisB.x - a.x;
+        const dy = P.basisB.y - a.y;
+        const l2 = dx * dx + dy * dy;
+        const u = l2 ? ((P.top.x - a.x) * dx + (P.top.y - a.y) * dy) / l2 : 0;
+        lijn(ctx, naarScherm, P.top, { x: a.x + u * dx, y: a.y + u * dy }, KLEUR.top, true);
       }
-    }
-    return beste;
-  }
-
-  const herstel = (snapshot) => {
-    foto.punten = JSON.parse(snapshot);
-  };
-
-  canvas.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    e.preventDefault();
-    try {
-      canvas.setPointerCapture(e.pointerId);
-    } catch {
-      // nagebootste of al losgelaten pointer: niet erg
-    }
-    const p = pos(e);
-    wijzers.set(e.pointerId, p);
-    if (wijzers.size === 2) {
-      if (gebaar && gebaar.soort === 'punt' && gebaar.bewogen) herstel(gebaar.voor);
-      const [a, b] = [...wijzers.values()];
-      gebaar = {
-        soort: 'knijp',
-        afstand: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
-        midden: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-        view: { ...view },
-      };
-      loep = null;
-      toonUitkomst();
-      teken();
-      return;
-    }
-    if (wijzers.size > 2) return;
-    const naam = puntBij(p, e.pointerType);
-    gebaar = naam
-      ? { soort: 'punt', naam, bewogen: false, voor: JSON.stringify(foto.punten), start: p, id: e.pointerId }
-      : { soort: 'tik', start: p, view: { ...view }, id: e.pointerId };
-    if (naam) teken();
-  });
-
-  canvas.addEventListener('pointermove', (e) => {
-    if (!wijzers.has(e.pointerId)) return;
-    const p = pos(e);
-    wijzers.set(e.pointerId, p);
-    if (!gebaar) return;
-    if (gebaar.soort === 'knijp') {
-      if (wijzers.size < 2) return;
-      const [a, b] = [...wijzers.values()];
-      const afst = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
-      const midden = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      const v0 = gebaar.view;
-      const fx = (gebaar.midden.x - v0.x) / v0.schaal;
-      const fy = (gebaar.midden.y - v0.y) / v0.schaal;
-      view.schaal = begrensSchaal((v0.schaal * afst) / gebaar.afstand);
-      view.x = midden.x - fx * view.schaal;
-      view.y = midden.y - fy * view.schaal;
-      passendStand = false;
-      begrens();
-      teken();
-    } else if (gebaar.soort === 'punt' && e.pointerId === gebaar.id) {
-      if (!gebaar.bewogen && Math.hypot(p.x - gebaar.start.x, p.y - gebaar.start.y) < 3) return;
-      gebaar.bewogen = true;
-      const fp = naarFoto(p);
-      const punt = { x: Math.min(W, Math.max(0, fp.x)), y: Math.min(H, Math.max(0, fp.y)) };
-      foto.punten[gebaar.naam] = { x: rond(punt.x), y: rond(punt.y), s: klikS() };
-      loep = { punt, scherm: p };
-      teken();
-      toonUitkomst();
-    } else if ((gebaar.soort === 'tik' || gebaar.soort === 'schuif') && e.pointerId === gebaar.id) {
-      const dx = p.x - gebaar.start.x;
-      const dy = p.y - gebaar.start.y;
-      if (gebaar.soort === 'tik' && Math.hypot(dx, dy) < 8) return;
-      gebaar.soort = 'schuif';
-      view.x = gebaar.view.x + dx;
-      view.y = gebaar.view.y + dy;
-      passendStand = false;
-      begrens();
-      teken();
-    }
-  });
-
-  const einde = (e, afgebroken) => {
-    if (!wijzers.has(e.pointerId)) return;
-    const p = pos(e);
-    wijzers.delete(e.pointerId);
-    const g = gebaar;
-    if (!g) return;
-    if (g.soort === 'knijp' || g.soort === 'klaar') {
-      gebaar = wijzers.size === 0 ? null : { soort: 'klaar' };
-      return;
-    }
-    gebaar = null;
-    loep = null;
-    if (g.soort === 'punt') {
-      if (g.bewogen && !afgebroken) {
-        geschiedenis.push(g.voor);
-        vastleggen();
-      } else {
-        if (g.bewogen) herstel(g.voor);
-        toonUitkomst();
-        teken();
-        // Alleen getikt (niet gesleept) vlak bij een bestaand punt: dan het volgende punt zetten.
-        if (!g.bewogen && !afgebroken) plaats(p);
+      for (const s of stappen()) {
+        if (P[s.naam]) stip(ctx, naarScherm, P[s.naam], KLEUR[s.groep], s.label, s.naam === actief, s.groep === 'basis');
       }
-    } else if (g.soort === 'tik' && !afgebroken) {
-      plaats(p);
-    }
-  };
-  const losgelaten = (e) => einde(e, false);
-  const afgebroken = (e) => einde(e, true);
-  window.addEventListener('pointerup', losgelaten);
-  window.addEventListener('pointercancel', afgebroken);
-  canvas.addEventListener('lostpointercapture', afgebroken); // na pointerup al opgeruimd, dan doet dit niets
-  canvas.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const p = pos(e);
-    zoom(Math.exp(-e.deltaY * 0.0015), p.x, p.y);
-  }, { passive: false });
+    },
+    sleepBegin: () => JSON.stringify(foto.punten),
+    herstel,
+    sleep: (naam, punt, { schaal }) => {
+      foto.punten[naam] = { x: rond(punt.x), y: rond(punt.y), s: klikS(schaal) };
+      toonUitkomst();
+    },
+    sleepKlaar: (naam, voor) => {
+      geschiedenis.push(voor);
+      vastleggen();
+    },
+    tik: (punt, { schaal }) => plaats(punt, schaal),
+    naWijziging: () => toonUitkomst(),
+  });
+  const { venster } = vlak;
+  const teken = vlak.teken;
+  const zoom = (f) => vlak.zoom(f);
 
-  function plaats(p) {
+  function plaats(fp, schaal) {
     const v = volgende();
     if (!v) return;
-    const fp = naarFoto(p);
     if (fp.x < 0 || fp.y < 0 || fp.x > W || fp.y > H) return;
     geschiedenis.push(JSON.stringify(foto.punten));
-    foto.punten[v.naam] = { x: rond(fp.x), y: rond(fp.y), s: klikS() };
+    foto.punten[v.naam] = { x: rond(fp.x), y: rond(fp.y), s: klikS(schaal) };
     vastleggen();
   }
 
@@ -546,10 +310,7 @@ export async function bouwFotoScherm(hoop, hulp) {
     ongedaanKnop,
     werkknop('Uitzoomen', 'min', 'foto-uitzoomen', () => zoom(1 / 1.6)),
     werkknop('Inzoomen', 'plus', 'foto-inzoomen', () => zoom(1.6)),
-    werkknop('Passend', 'passend', 'foto-passend', () => {
-      zetPassend();
-      teken();
-    }),
+    werkknop('Passend', 'passend', 'foto-passend', () => vlak.passend()),
     werkknop('Wissen', 'prullenbak', 'foto-wissen', async () => {
       if (Object.keys(foto.punten).length === 0) return;
       const ok = await hulp.bevestig({ titel: 'Alle punten wissen?', tekst: 'Je kunt dit daarna nog ongedaan maken.', knop: 'Wissen', gevaar: true });
@@ -668,10 +429,7 @@ export async function bouwFotoScherm(hoop, hulp) {
   return {
     element,
     opruimen: () => {
-      if (waarnemer) waarnemer.disconnect();
-      window.removeEventListener('resize', pasGrootteAan);
-      window.removeEventListener('pointerup', losgelaten);
-      window.removeEventListener('pointercancel', afgebroken);
+      vlak.opruimen();
       URL.revokeObjectURL(url);
     },
   };
