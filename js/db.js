@@ -158,7 +158,13 @@ export async function hopenVanProject(projectId) {
   return lees('hopen', (s) => belofte(s.index('projectId').getAll(projectId)));
 }
 
-const fotoIdVan = (hoop) => (hoop && hoop.foto && typeof hoop.foto.fotoId === 'string' ? hoop.foto.fotoId : null);
+/** Sleutels van de afbeeldingen bij een hoop: de foto (methode B) en de hoogtekaart van de scan (methode D). */
+export function fotoIdsVan(hoop) {
+  const ids = [];
+  if (hoop && hoop.foto && typeof hoop.foto.fotoId === 'string') ids.push(hoop.foto.fotoId);
+  if (hoop && hoop.scan && typeof hoop.scan.kaartId === 'string') ids.push(hoop.scan.kaartId);
+  return ids;
+}
 
 /** Verwijdert een project met al zijn hopen en hun foto's in één keer. */
 export async function verwijderProject(projectId) {
@@ -166,7 +172,7 @@ export async function verwijderProject(projectId) {
     geheugen.projecten.delete(projectId);
     for (const [id, h] of geheugen.hopen) {
       if (h.projectId !== projectId) continue;
-      if (fotoIdVan(h)) geheugen.fotos.delete(fotoIdVan(h));
+      for (const f of fotoIdsVan(h)) geheugen.fotos.delete(f);
       geheugen.hopen.delete(id);
     }
     return;
@@ -180,24 +186,24 @@ export async function verwijderProject(projectId) {
   const verzoek = hopen.index('projectId').getAll(projectId);
   verzoek.onsuccess = () => {
     for (const h of verzoek.result) {
-      if (fotoIdVan(h)) fotos.delete(fotoIdVan(h));
+      for (const f of fotoIdsVan(h)) fotos.delete(f);
       hopen.delete(h.id);
     }
   };
   await klaar(t);
 }
 
-/** Verwijdert één hoop met zijn foto. */
+/** Verwijdert één hoop met zijn foto en hoogtekaart. */
 export async function verwijderHoop(hoop) {
   if (geheugen) {
     geheugen.hopen.delete(hoop.id);
-    if (fotoIdVan(hoop)) geheugen.fotos.delete(fotoIdVan(hoop));
+    for (const f of fotoIdsVan(hoop)) geheugen.fotos.delete(f);
     return;
   }
   const db = await openDb();
   const t = db.transaction(['hopen', 'fotos'], 'readwrite');
   t.objectStore('hopen').delete(hoop.id);
-  if (fotoIdVan(hoop)) t.objectStore('fotos').delete(fotoIdVan(hoop));
+  for (const f of fotoIdsVan(hoop)) t.objectStore('fotos').delete(f);
   await klaar(t);
 }
 
@@ -218,22 +224,29 @@ export async function bewaarProjectMetHopen(project, hopen, fotos = []) {
 }
 
 /**
- * Bewaart een hoop met een nieuwe foto in één keer en ruimt de oude foto op.
- * foto: { id, type, breedte, hoogte, data: ArrayBuffer }.
+ * Bewaart een hoop met nieuwe afbeeldingen in één keer en ruimt oude afbeeldingen op.
+ * nieuwe: [{ id, type, breedte, hoogte, data: ArrayBuffer }]; weg: sleutels die weg mogen.
  */
-export async function bewaarHoopMetFoto(hoop, foto, oudeFotoId = null) {
+export async function bewaarHoopMetFotos(hoop, nieuwe = [], weg = []) {
+  const blijft = new Set(nieuwe.map((f) => f.id));
+  const verwijder = weg.filter((id) => id && !blijft.has(id));
   if (geheugen) {
-    geheugen.fotos.set(foto.id, kopie(foto));
-    if (oudeFotoId && oudeFotoId !== foto.id) geheugen.fotos.delete(oudeFotoId);
+    for (const f of nieuwe) geheugen.fotos.set(f.id, kopie(f));
+    for (const id of verwijder) geheugen.fotos.delete(id);
     geheugen.hopen.set(hoop.id, kopie(hoop));
     return;
   }
   const db = await openDb();
   const t = db.transaction(['hopen', 'fotos'], 'readwrite');
-  t.objectStore('fotos').put(foto);
-  if (oudeFotoId && oudeFotoId !== foto.id) t.objectStore('fotos').delete(oudeFotoId);
+  for (const f of nieuwe) t.objectStore('fotos').put(f);
+  for (const id of verwijder) t.objectStore('fotos').delete(id);
   t.objectStore('hopen').put(hoop);
   await klaar(t);
+}
+
+/** Bewaart een hoop met een nieuwe foto in één keer en ruimt de oude foto op. */
+export function bewaarHoopMetFoto(hoop, foto, oudeFotoId = null) {
+  return bewaarHoopMetFotos(hoop, [foto], oudeFotoId ? [oudeFotoId] : []);
 }
 
 /** Kopie van een foto met een nieuwe sleutel (voor dupliceren), of null. */
@@ -286,14 +299,18 @@ export async function exporteer({ metFotos = false } = {}) {
   ]);
   const fotos = [];
   if (metFotos) {
-    const nodig = new Set(hopen.map(fotoIdVan).filter(Boolean));
+    const nodig = new Set(hopen.flatMap(fotoIdsVan));
     for (const f of await alle('fotos')) {
       if (!nodig.has(f.id)) continue;
       fotos.push({ id: f.id, type: f.type, breedte: f.breedte, hoogte: f.hoogte, data: naarBase64(f.data) });
     }
   } else {
     // Zonder foto's: de verwijzing en de punten gaan niet mee, de maten wel.
-    for (const h of hopen) if (h.foto) h.foto = null;
+    // Van een scan gaan de uitkomst en de omtrek wel mee, de hoogtekaart niet.
+    for (const h of hopen) {
+      if (h.foto) h.foto = null;
+      if (h.scan) h.scan.kaartId = null;
+    }
   }
   return { projecten, hopen, materialen, instellingen: inst, fotos };
 }
