@@ -264,10 +264,14 @@ export function bouwScanScherm(hoop, hulp) {
   let rasterNr = 0;
   let rekenNr = 0;
   let geschiedenis = [];
+  let voorstel = null; // { nr, kandidaten, keuze } van het laatste omtrekvoorstel
+  let wilVoorstel = false; // na het eerste raster van een nieuw bestand zelf een omtrek voorstellen
+  let voorstelWacht = null; // { nr, auto }: het voorstel waar de worker nu aan rekent
+  let uitVoorstel = null; // { nr, keuze }: uit welk voorstel de omtrek komt (gaat mee in ongedaan maken)
   const timers = {};
   const wachtend = new Set(); // vertraagde wijzigingen die nog niet zijn doorgerekend
   const instel = {
-    as: 2, omgekeerd: false, schaal: 1, cel: null, omtrek: [], basis: { soort: 'vlak', hoogte: null }, drempel: core.SCAN_DREMPEL,
+    as: 2, omgekeerd: false, schaal: 1, cel: null, omtrek: [], omtrekBron: null, basis: { soort: 'vlak', hoogte: null }, drempel: core.SCAN_DREMPEL,
   };
 
   const later = (naam, ms, fn) => {
@@ -316,6 +320,7 @@ export function bouwScanScherm(hoop, hulp) {
       el('div', { class: 'uitklap-inhoud' },
         el('ul', { class: 'opsomming' },
           el('li', {}, 'Loop rustig rondom de hoop en scan ook een strook grond van minstens een meter rondom. Die grond bepaalt het basisvlak.'),
+          el('li', {}, 'Na het inlezen stelt de app zelf een omtrek voor rond wat midden in je scan boven de grond uitsteekt. Controleer die altijd op de kaart.'),
           el('li', {}, 'Exporteer de puntenwolk als LAS (niet gecomprimeerd, dus geen LAZ), PLY, XYZ, CSV, PTS of OBJ.'),
           el('li', {}, 'Het bestand blijft op je toestel. Hoopmeter bewaart alleen de uitkomst, de omtrek en een afbeelding van de hoogtekaart.'),
           el('li', {}, 'Wil je eerst oefenen? "Oefenbestand gebruiken" maakt een kegel van 12 m doorsnede en 4 m hoog op een schuine ondergrond (echt volume 150,80 m³).'),
@@ -388,7 +393,7 @@ export function bouwScanScherm(hoop, hulp) {
   const werkbalk = el('div', { class: 'werkbalk', role: 'toolbar', 'aria-label': 'Omtrek bewerken' },
     werkknop('Ongedaan', 'ongedaan', 'scan-ongedaan', () => {
       if (geschiedenis.length === 0) return;
-      instel.omtrek = JSON.parse(geschiedenis.pop());
+      zetStap(geschiedenis.pop());
       naOmtrek();
     }),
     werkknop('Uitzoomen', 'min', 'scan-uitzoomen', () => vlak && vlak.zoom(1 / 1.6)),
@@ -400,6 +405,7 @@ export function bouwScanScherm(hoop, hulp) {
       if (!ok) return;
       bewaarStap();
       instel.omtrek = [];
+      instel.omtrekBron = null;
       naOmtrek();
     }),
   );
@@ -410,9 +416,35 @@ export function bouwScanScherm(hoop, hulp) {
       if (!R) return;
       bewaarStap();
       instel.omtrek = core.omtrekRondom(R).map(([u, v]) => [rond3(u), rond3(v)]);
+      instel.omtrekBron = 'rondom';
       naOmtrek();
     },
   });
+  const voorstelKnop = knop('Omtrek voorstellen', {
+    soort: 'primair',
+    icoonNaam: 'voorstel',
+    attrs: { 'data-test': 'scan-voorstel' },
+    bijKlik: () => {
+      if (!R) return;
+      if (voorstel && voorstel.nr === R.nr && voorstel.kandidaten.length > 0) kiesKandidaat(0);
+      else vraagVoorstel();
+    },
+  });
+  const anderKnop = knop('Ander voorwerp', {
+    icoonNaam: 'ander',
+    attrs: { 'data-test': 'scan-ander', hidden: true },
+    bijKlik: () => {
+      if (!voorstel || voorstel.kandidaten.length < 2) return;
+      kiesKandidaat((voorstel.keuze + 1) % voorstel.kandidaten.length);
+    },
+  });
+
+  const voorstelRij = el('div', { class: 'knoppen' }, voorstelKnop, anderKnop);
+  /** "Ander voorwerp" alleen bij meer kandidaten; dan staan de twee knoppen naast elkaar. */
+  const toonAnder = (zichtbaar) => {
+    anderKnop.hidden = !zichtbaar;
+    voorstelRij.classList.toggle('knoppen-2', zichtbaar);
+  };
 
   const stap3 = el('section', { class: 'scan-stap scan-stap-kaart', hidden: true, 'data-test': 'scan-stap-3' },
     el('h2', { class: 'kop' }, '3. Hoop uitknippen'),
@@ -420,6 +452,7 @@ export function bouwScanScherm(hoop, hulp) {
     kaartPlek,
     werkbalk,
     legenda,
+    voorstelRij,
     el('div', { class: 'knoppen' }, rondomKnop),
   );
 
@@ -610,10 +643,59 @@ export function bouwScanScherm(hoop, hulp) {
     start(maakBestand(pw.maakOefenPly(), 'oefenhoop.ply'), 'oefenhoop.ply');
   }
 
+  /** auto: na het inlezen van een nieuw bestand (niet na een tik op "Omtrek voorstellen"). */
+  function vraagVoorstel(auto = false) {
+    if (!worker || !R) return;
+    voorstel = null;
+    toonAnder(false);
+    voorstelKnop.disabled = true;
+    voorstelWacht = { nr: R.nr, auto };
+    if (instel.omtrek.length < 3) instructie.textContent = 'De app zoekt wat boven de grond uitsteekt…';
+    worker.postMessage({ soort: 'voorstel', nr: R.nr });
+  }
+
+  function naVoorstel(b) {
+    const auto = voorstelWacht ? voorstelWacht.auto : false;
+    voorstelWacht = null;
+    voorstelKnop.disabled = false;
+    element.dataset.voorstelKlaar = String(b.nr); // voor de tests
+    voorstel = { nr: b.nr, kandidaten: b.ok && Array.isArray(b.kandidaten) ? b.kandidaten : [], keuze: 0 };
+    // Heb je intussen zelf een omtrek gezet (of "Rondom alles" gekozen), dan blijft die staan.
+    const eigen = auto && instel.omtrek.length > 0;
+    if (voorstel.kandidaten.length === 0 || eigen) {
+      toonAnder(false);
+      toonInstructie();
+      if (!eigen) hulp.meld((b.fouten && b.fouten[0]) || 'De app vond geen hoop. Zet de omtrek zelf.');
+      return;
+    }
+    kiesKandidaat(0);
+  }
+
+  function kiesKandidaat(i) {
+    if (!voorstel || !voorstel.kandidaten[i]) return;
+    bewaarStap();
+    voorstel.keuze = i;
+    uitVoorstel = { nr: voorstel.nr, keuze: i };
+    instel.omtrek = voorstel.kandidaten[i].omtrek.map(([u, v]) => [rond3(u), rond3(v)]);
+    instel.omtrekBron = 'voorstel';
+    toonAnder(voorstel.kandidaten.length > 1);
+    element.dataset.voorstel = `${i + 1}/${voorstel.kandidaten.length}`; // voor de tests
+    naOmtrek();
+    // Inzoomen op het voorstel, zodat je het kunt controleren en de punten kunt pakken.
+    if (vlak) {
+      const px = instel.omtrek.map(naarPx);
+      vlak.toon(Math.min(...px.map((p) => p.x)), Math.min(...px.map((p) => p.y)), Math.max(...px.map((p) => p.x)), Math.max(...px.map((p) => p.y)));
+    }
+  }
+
   function vraagRaster() {
     if (!worker || !overzicht) return;
     rasterNr += 1;
     element.dataset.raster = String(rasterNr); // voor de tests: welk raster is gevraagd
+    // Een voorstel hoort bij één raster: na omdraaien, een andere as of schaal klopt het niet meer.
+    voorstel = null;
+    toonAnder(false);
+    voorstelKnop.disabled = true;
     gebruikKnop.disabled = true;
     zetFase('raster');
     toonVoortgang('Hoogtekaart maken…', 0);
@@ -662,6 +744,10 @@ export function bouwScanScherm(hoop, hulp) {
     } else if (b.soort === 'raster') {
       if (b.nr !== rasterNr) return; // er komt nog een nieuwer raster
       naRaster(b);
+    } else if (b.soort === 'voorstel') {
+      // Hoort bij een ouder raster of bij een verzoek dat al is vervangen.
+      if (!R || b.nr !== R.nr || b.nr !== rasterNr || !voorstelWacht || voorstelWacht.nr !== b.nr) return;
+      naVoorstel(b);
     } else if (b.soort === 'uitkomst') {
       if (b.id !== rekenNr) return;
       uitkomst = b;
@@ -673,6 +759,13 @@ export function bouwScanScherm(hoop, hulp) {
         toonUitkomst();
       } else if (b.taak === 'raster' && b.nr !== rasterNr) {
         // verouderd verzoek
+      } else if (b.taak === 'voorstel') {
+        if (voorstelWacht && voorstelWacht.nr === b.nr) {
+          voorstelWacht = null;
+          voorstelKnop.disabled = false;
+          toonInstructie();
+          hulp.meld(b.tekst);
+        }
       } else {
         mislukt(b.tekst);
       }
@@ -690,6 +783,7 @@ export function bouwScanScherm(hoop, hulp) {
       instel.schaal = Number.isFinite(s.schaal) && s.schaal > 0 ? s.schaal : 1;
       instel.cel = s.celAuto !== true && Number.isFinite(s.cel) && s.cel > 0 ? s.cel : null;
       instel.omtrek = Array.isArray(s.omtrek) ? s.omtrek.map((p) => [p[0], p[1]]) : [];
+      instel.omtrekBron = Object.prototype.hasOwnProperty.call(core.OMTREK_BRONNEN, s.omtrekBron) ? s.omtrekBron : null;
       instel.basis = { soort: s.basis && s.basis.soort === 'horizontaal' ? 'horizontaal' : 'vlak', hoogte: s.basis && Number.isFinite(s.basis.hoogte) ? s.basis.hoogte : null };
       instel.drempel = Number.isFinite(s.drempel) ? s.drempel : core.SCAN_DREMPEL;
       hulp.meld('De instellingen en de omtrek van de vorige keer zijn teruggezet.');
@@ -699,9 +793,14 @@ export function bouwScanScherm(hoop, hulp) {
       instel.schaal = 1;
       instel.cel = null;
       instel.omtrek = [];
+      instel.omtrekBron = null;
       instel.basis = { soort: 'vlak', hoogte: null };
       instel.drempel = core.SCAN_DREMPEL;
     }
+    voorstel = null;
+    uitVoorstel = null;
+    toonAnder(false);
+    wilVoorstel = instel.omtrek.length < 3;
     geschiedenis = [];
     formaatTekst.textContent = b.formaat;
     puntenTekst.textContent = aantalTekst(b.punten);
@@ -793,8 +892,10 @@ export function bouwScanScherm(hoop, hulp) {
     if (!overzicht || k === instel.as) return;
     instel.as = k;
     instel.omgekeerd = k === overzicht.keuze.as ? overzicht.keuze.omgekeerd : false;
-    // Andere as: de omtrek past niet meer op de kaart.
+    // Andere as: de omtrek past niet meer op de kaart. Op het nieuwe raster stelt de app er opnieuw een voor.
     instel.omtrek = [];
+    instel.omtrekBron = null;
+    wilVoorstel = true;
     instel.basis.hoogte = null;
     zetInvoer(hoogteVeld, null);
     geschiedenis = [];
@@ -807,7 +908,8 @@ export function bouwScanScherm(hoop, hulp) {
     instel.omgekeerd = !instel.omgekeerd;
     // Omdraaien spiegelt u en w: de omtrek en de hoogte van het vlak draaien mee.
     instel.omtrek = instel.omtrek.map(([u, v]) => [-u, v]);
-    geschiedenis = geschiedenis.map((s) => JSON.stringify(JSON.parse(s).map(([u, v]) => [-u, v])));
+    geschiedenis = geschiedenis.map((t) => herschrijfStap(t, ([u, v]) => [-u, v]));
+    wilVoorstel = instel.omtrek.length < 3;
     if (Number.isFinite(instel.basis.hoogte)) {
       instel.basis.hoogte = -instel.basis.hoogte;
       zetInvoer(hoogteVeld, instel.basis.hoogte);
@@ -821,12 +923,13 @@ export function bouwScanScherm(hoop, hulp) {
     const f = g / instel.schaal;
     instel.schaal = g;
     instel.omtrek = instel.omtrek.map(([u, v]) => [rond3(u * f), rond3(v * f)]);
-    geschiedenis = geschiedenis.map((s) => JSON.stringify(JSON.parse(s).map(([u, v]) => [rond3(u * f), rond3(v * f)])));
+    geschiedenis = geschiedenis.map((t) => herschrijfStap(t, ([u, v]) => [rond3(u * f), rond3(v * f)]));
     if (Number.isFinite(instel.basis.hoogte)) {
       instel.basis.hoogte = rond3(instel.basis.hoogte * f);
       zetInvoer(hoogteVeld, instel.basis.hoogte);
     }
     instel.cel = null; // na een andere schaal opnieuw automatisch kiezen
+    wilVoorstel = instel.omtrek.length < 3;
     toonAs();
     vraagRaster();
   }
@@ -857,6 +960,15 @@ export function bouwScanScherm(hoop, hulp) {
     toonInstructie();
     bereken();
     tekenZijaanzicht();
+    if (voorstel && voorstel.nr !== R.nr) {
+      voorstel = null;
+      toonAnder(false);
+    }
+    // Een voorstel voor een vorig raster komt niet meer: de knop werkt weer.
+    if (voorstelWacht && voorstelWacht.nr !== R.nr) voorstelWacht = null;
+    voorstelKnop.disabled = Boolean(voorstelWacht);
+    if (wilVoorstel && instel.omtrek.length === 0) vraagVoorstel(true);
+    wilVoorstel = false;
   }
 
   const naarPx = ([u, v]) => ({ x: (u - R.u0) / R.cel, y: R.ny - (v - R.v0) / R.cel });
@@ -877,16 +989,15 @@ export function bouwScanScherm(hoop, hulp) {
       tekenBovenop: (ctx, { naarScherm, actief }) => {
         tekenOmtrek(ctx, instel.omtrek.map((p) => naarScherm(naarPx(p))), { actief: actief === null ? -1 : Number(actief) });
       },
-      sleepBegin: () => JSON.stringify(instel.omtrek),
-      herstel: (snap) => {
-        instel.omtrek = JSON.parse(snap);
-      },
+      sleepBegin: () => stap(),
+      herstel: (snap) => zetStap(snap),
       sleep: (naam, punt) => {
         instel.omtrek[Number(naam)] = naarUv(punt);
       },
       sleepKlaar: (naam, voor) => {
         geschiedenis.push(voor);
         if (geschiedenis.length > MAX_GESCHIEDENIS) geschiedenis.shift();
+        markeerZelf();
         naOmtrek();
       },
       tik: (punt, { schaal }) => voegPuntToe(punt, schaal),
@@ -903,9 +1014,37 @@ export function bouwScanScherm(hoop, hulp) {
     legendaHoog.textContent = `${core.formatGetal(bereik.hoog, 2)} m`;
   }
 
+  /** Omtrek en herkomst als tekst, voor ongedaan maken. */
+  function stap() {
+    return JSON.stringify({ omtrek: instel.omtrek, bron: instel.omtrekBron, uit: uitVoorstel });
+  }
+
+  /** Een bewaarde stap met omgerekende punten (na omdraaien of een andere schaal). */
+  function herschrijfStap(tekst, fn) {
+    const s = JSON.parse(tekst);
+    return JSON.stringify({ omtrek: s.omtrek.map(fn), bron: s.bron, uit: s.uit || null });
+  }
+
+  function zetStap(tekst) {
+    const s = JSON.parse(tekst);
+    instel.omtrek = s.omtrek;
+    instel.omtrekBron = s.bron;
+    uitVoorstel = s.uit || null;
+    // Terug naar een eerder voorstel: "Ander voorwerp" gaat vanaf die kandidaat verder.
+    if (voorstel && uitVoorstel && uitVoorstel.nr === voorstel.nr && voorstel.kandidaten[uitVoorstel.keuze]) {
+      voorstel.keuze = uitVoorstel.keuze;
+      element.dataset.voorstel = `${voorstel.keuze + 1}/${voorstel.kandidaten.length}`; // voor de tests
+    }
+  }
+
   function bewaarStap() {
-    geschiedenis.push(JSON.stringify(instel.omtrek));
+    geschiedenis.push(stap());
     if (geschiedenis.length > MAX_GESCHIEDENIS) geschiedenis.shift();
+  }
+
+  /** Na tikken of slepen: een voorgestelde omtrek is nu aangepast, anders zelf gezet. */
+  function markeerZelf() {
+    instel.omtrekBron = instel.omtrekBron === 'voorstel' || instel.omtrekBron === 'aangepast' ? 'aangepast' : 'zelf';
   }
 
   function voegPuntToe(punt, schaal) {
@@ -937,6 +1076,7 @@ export function bouwScanScherm(hoop, hulp) {
       }
       instel.omtrek.splice(beste + 1, 0, nieuw);
     }
+    markeerZelf();
     naOmtrek();
   }
 
@@ -948,9 +1088,13 @@ export function bouwScanScherm(hoop, hulp) {
 
   function toonInstructie() {
     const n = instel.omtrek.length;
-    if (n === 0) instructie.textContent = 'Tik op de grond rondom de hoop, net buiten de voet. Zet minstens 3 punten, of kies "Rondom alles".';
+    if (n === 0) instructie.textContent = 'Tik op de grond rondom de hoop, net buiten de voet. Zet minstens 3 punten, of kies "Omtrek voorstellen".';
     else if (n < 3) instructie.textContent = `Nog ${3 - n} ${3 - n === 1 ? 'punt' : 'punten'} nodig. Tik verder rondom de hoop.`;
-    else instructie.textContent = `Omtrek met ${n} punten. Tik om een punt toe te voegen, sleep om een punt te verplaatsen.`;
+    else if (instel.omtrekBron === 'voorstel' && voorstel && uitVoorstel && uitVoorstel.nr === voorstel.nr && voorstel.kandidaten[uitVoorstel.keuze]) {
+      const k = voorstel.kandidaten[uitVoorstel.keuze];
+      const welk = voorstel.kandidaten.length > 1 ? ` (${uitVoorstel.keuze + 1} van ${voorstel.kandidaten.length})` : '';
+      instructie.textContent = `De app heeft een omtrek voorgesteld${welk}: ongeveer ${core.formatGetal(k.lang, k.lang < 10 ? 1 : 0)} × ${core.formatGetal(k.kort, k.kort < 10 ? 1 : 0)} m, ${core.formatGetal(k.hoogte, 1)} m hoog. Controleer of de hele hoop binnen de gele lijn ligt, met een strook grond eromheen. Sleep een punt om het aan te passen.`;
+    } else instructie.textContent = `Omtrek met ${n} punten. Tik om een punt toe te voegen, sleep om een punt te verplaatsen.`;
   }
 
   // ------------------------------------------------------------------ basis en uitkomst
@@ -988,7 +1132,7 @@ export function bouwScanScherm(hoop, hulp) {
       delen.push(el('div', { class: 'resultaat-getal', 'data-test': 'scan-volume' }, '–', el('span', { class: 'eenh' }, ' m³')));
       const tekst = u && u.fouten && u.fouten.length
         ? u.fouten.join(' ')
-        : 'Zet eerst de omtrek in stap 3, of tik op "Rondom alles".';
+        : 'Zet eerst de omtrek in stap 3, of tik op "Omtrek voorstellen".';
       delen.push(el('p', { class: 'resultaat-noot', 'data-test': 'scan-melding' }, tekst));
       uitkomstDoos.replaceChildren(...delen);
       return;
@@ -998,17 +1142,20 @@ export function bouwScanScherm(hoop, hulp) {
       : `automatisch, helling ${core.formatGetal(u.helling, 1)}%`;
     delen.push(
       el('div', { class: 'resultaat-getal', 'data-test': 'scan-volume', 'data-waarde': String(u.volume) }, core.formatGetal(u.volume, 1), el('span', { class: 'eenh' }, ' m³')),
-      el('div', { class: 'resultaat-marge', 'data-test': 'scan-marge', 'data-waarde': String(u.sigma) }, core.formatMarge(u.sigma)),
+      core.literTekst(u.volume) ? el('div', { class: 'resultaat-liter', 'data-test': 'scan-liter' }, core.literTekst(u.volume)) : null,
+      el('div', { class: 'resultaat-marge', 'data-test': 'scan-marge', 'data-waarde': String(u.sigma) }, core.margeTekst(u.volume, u.sigma)),
       el('dl', { class: 'gegevens scan-gegevens' },
         regel('Oppervlak van de hoop', `${core.formatGetal(u.oppervlak, 1)} m²`, 'scan-oppervlak'),
         Number.isFinite(u.hoogste) ? regel('Hoogste punt boven de basis', `${core.formatGetal(u.hoogste, 2)} m`) : null,
         regel('Basisvlak', basisTekst, 'scan-basis'),
         regel('Afwijking van de grond (RMS)', `${core.formatGetal(u.rms, 3)} m`, 'scan-rms'),
         regel('Aangevulde cellen', `${core.formatGetal(u.aangevuld * 100, 0)}%`, 'scan-aangevuld'),
+        u.uitschieters > 0 ? regel('Losse uitschieters genegeerd', `${u.uitschieters} ${u.uitschieters === 1 ? 'cel' : 'cellen'}`, 'scan-uitschieters') : null,
         regel('Celgrootte', `${core.formatGetal(R.cel, R.cel < 0.01 ? 3 : 2)} m`),
       ),
       el('p', { class: 'resultaat-noot' },
-        `Marge: ± ${core.formatGetal(u.sigmaRms, 1)} m³ uit de afwijking van de grond (oppervlak × RMS) en ± ${core.formatGetal(u.dVcel, 1)} m³ uit de celgrootte, kwadratisch opgeteld. Schatting; de marge is indicatief.`),
+        `Marge: ± ${core.inhoudTekst(u.sigmaRms, u.volume)} uit de afwijking van de grond (oppervlak × RMS) en ± ${core.inhoudTekst(u.dVcel, u.volume)} uit de celgrootte, kwadratisch opgeteld. Schatting; de marge is indicatief.`),
+      core.perCmTekst(u.perCm) ? el('p', { class: 'resultaat-noot', 'data-test': 'scan-percm', 'data-waarde': String(u.perCm) }, core.perCmTekst(u.perCm)) : null,
     );
     for (const w of u.waarschuwingen || []) delen.push(el('p', { class: 'waarschuwing' }, w));
     uitkomstDoos.replaceChildren(...delen);
@@ -1038,6 +1185,7 @@ export function bouwScanScherm(hoop, hulp) {
         cel: R.cel,
         celAuto: R.automatisch === true,
         omtrek: instel.omtrek.map((p) => [p[0], p[1]]),
+        omtrekBron: instel.omtrekBron,
         basis: { soort: instel.basis.soort, hoogte: Number.isFinite(instel.basis.hoogte) ? instel.basis.hoogte : null },
         drempel: instel.drempel,
         uitkomst: {
@@ -1051,6 +1199,8 @@ export function bouwScanScherm(hoop, hulp) {
           dVcel: u.dVcel,
           sigmaRms: u.sigmaRms,
           vlak: u.vlak,
+          perCm: Number.isFinite(u.perCm) ? u.perCm : null,
+          uitschieters: Number.isInteger(u.uitschieters) ? u.uitschieters : null,
         },
         kaartId: kaart ? kaart.id : null,
       };

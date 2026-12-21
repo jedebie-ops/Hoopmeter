@@ -559,6 +559,14 @@ p { margin: 0 0 .75rem; }
 
 .resultaat-getal .eenh { font-size: .5em; margin-left: .12em; font-weight: 700; }
 
+.resultaat-liter {
+  font-family: var(--cijfers);
+  font-variant-numeric: tabular-nums lining-nums;
+  font-size: 1.35rem;
+  font-weight: 700;
+  margin-bottom: .2rem;
+}
+
 .resultaat-marge {
   font-family: var(--cijfers);
   font-variant-numeric: tabular-nums lining-nums;

@@ -10,7 +10,7 @@ import { bouwFotoScherm, fotoVoorRapport } from './foto.js';
 import { bouwKantelScherm } from './kantel.js';
 import { bouwScanScherm, kaartVoorRapport } from './scan.js';
 
-const APP_VERSIE = '3.0.0';
+const APP_VERSIE = '3.1.0';
 
 const $ = (id) => document.getElementById(id);
 const inhoud = $('inhoud');
@@ -892,7 +892,8 @@ function vulResultaat(doos, hoop) {
   }
   delen.push(
     el('div', { class: 'resultaat-getal', 'data-test': 'volume' }, core.formatGetal(r.volume, 1), el('span', { class: 'eenh' }, ' m³')),
-    el('div', { class: 'resultaat-marge', 'data-test': 'marge' }, core.formatMarge(r.sigma)),
+    core.literTekst(r.volume) ? el('div', { class: 'resultaat-liter', 'data-test': 'liter' }, core.literTekst(r.volume)) : null,
+    el('div', { class: 'resultaat-marge', 'data-test': 'marge' }, core.margeTekst(r.volume, r.sigma)),
   );
   if (r.ton !== null) {
     delen.push(el('div', { class: 'resultaat-ton' },
@@ -906,7 +907,7 @@ function vulResultaat(doos, hoop) {
   const code = core.methodeCode(hoop);
   delen.push(el('p', { class: 'resultaat-noot' },
     code === 'D'
-      ? `Schatting uit de scan (${core.scanDetail(hoop.scan)}). Marge uit de afwijking van de grond ten opzichte van het basisvlak en de invloed van de celgrootte.`
+      ? `Schatting uit de scan (${core.scanDetail(hoop.scan)}). Marge uit de afwijking van de grond ten opzichte van het basisvlak en de invloed van de celgrootte.${hoop.scan && hoop.scan.uitkomst && core.perCmTekst(hoop.scan.uitkomst.perCm) ? ` ${core.perCmTekst(hoop.scan.uitkomst.perCm)}` : ''}`
       : code === 'A'
       ? `Schatting op basis van de gekozen vorm. Marge met ± ${core.formatInvoer(r.meetOnzekerheid)} m per maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`
       : `Schatting op basis van de gekozen vorm. Marge met de eigen marge van gemeten maten (foto of kantelsensor), ± ${core.formatInvoer(r.meetOnzekerheid)} m per zelf ingevulde maat en ${core.formatInvoer(r.vormAfwijking * 100)}% vormafwijking.`));

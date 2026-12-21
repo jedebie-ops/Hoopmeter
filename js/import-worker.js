@@ -7,6 +7,7 @@
 //   { soort: 'open', bestand, naam }                   → 'overzicht'
 //   { soort: 'raster', nr, as, omgekeerd, schaal, cel } → 'raster'  (cel null = automatisch)
 //   { soort: 'bereken', id, omtrek, basis, drempel }   → 'uitkomst'
+//   { soort: 'voorstel', nr }                          → 'voorstel' (omtrek voorstellen voor raster nr)
 // Tussendoor: { soort: 'voortgang', fase, fractie, punten }. Bij een fout: { soort: 'fout', tekst }.
 // Annuleren: het scherm stopt de worker (terminate).
 
@@ -32,6 +33,7 @@ async function verwerk(b) {
     if (b.soort === 'open') await open(b.bestand, b.naam);
     else if (b.soort === 'raster') await maakRaster(b);
     else if (b.soort === 'bereken') bereken(b);
+    else if (b.soort === 'voorstel') stelVoor(b);
   } catch (fout) {
     const tekst = fout instanceof pw.LeesFout
       ? fout.message
@@ -165,6 +167,12 @@ async function maakRaster({ nr, as, omgekeerd, schaal, cel }) {
     vergroot: gebruikt !== gevraagd,
     hoogte,
   }, [hoogte.buffer]);
+}
+
+function stelVoor({ nr }) {
+  if (!raster) throw new pw.LeesFout('Het raster is nog niet klaar.');
+  const uit = core.stelOmtrekVoor(raster);
+  self.postMessage({ soort: 'voorstel', nr, ok: uit.ok, fouten: uit.fouten, kandidaten: uit.kandidaten, grond: uit.grond });
 }
 
 function bereken({ id, omtrek, basis, drempel }) {

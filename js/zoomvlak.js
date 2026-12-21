@@ -26,7 +26,7 @@ export const KLEUR = Object.freeze({ donker: '#14212B', licht: '#FFFFFF' });
  *   tik(punt, { schaal }) – tik op het beeld (ook op een punt zonder te slepen);
  *   naWijziging() – na een afgebroken sleep of het begin van knijpen.
  * }
- * Geeft { venster, canvas, teken, zoom, passend, schaal, opruimen }.
+ * Geeft { venster, canvas, teken, zoom, toon, passend, schaal, opruimen }.
  */
 export function maakZoomvlak(opties) {
   const { bron, breedte: W, hoogte: H } = opties;
@@ -66,6 +66,22 @@ export function maakZoomvlak(opties) {
     view.y = (cssH - H * view.schaal) / 2;
     passendStand = true;
   };
+
+  /** Toont het deel (x0, y0)–(x1, y1) van de bron (bronpixels) met ruimte eromheen; nooit kleiner dan passend. */
+  function toon(x0, y0, x1, y1) {
+    if (!(cssB > 0 && cssH > 0) || ![x0, y0, x1, y1].every(Number.isFinite)) return;
+    const s = begrensSchaal(Math.min(cssB / (Math.max(1, x1 - x0) * 1.6), cssH / (Math.max(1, y1 - y0) * 1.6)));
+    if (s <= passendSchaal) {
+      zetPassend();
+    } else {
+      view.schaal = s;
+      view.x = cssB / 2 - ((x0 + x1) / 2) * s;
+      view.y = cssH / 2 - ((y0 + y1) / 2) * s;
+      passendStand = false;
+      begrens();
+    }
+    teken();
+  }
 
   function zoom(factor, cx = cssB / 2, cy = cssH / 2) {
     const nieuw = begrensSchaal(view.schaal * factor);
@@ -296,6 +312,7 @@ export function maakZoomvlak(opties) {
     canvas,
     teken,
     zoom,
+    toon,
     passend: () => {
       zetPassend();
       teken();

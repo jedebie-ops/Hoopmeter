@@ -14,6 +14,8 @@ import {
   veiligeBestandsnaam,
   scanDetail,
   scanTekst,
+  inhoudTekst,
+  OMTREK_BRONNEN,
   ASSEN,
   VORMEN,
 } from './core.js';
@@ -41,11 +43,16 @@ function scanRegels(hoop) {
     regel('As naar boven', `${ASSEN[s.as] ?? 'Z'}${s.omgekeerd ? ', omgedraaid' : ''}`),
     regel('Schaalfactor', formatInvoer(Number.isFinite(s.schaal) ? s.schaal : 1)),
     regel('Celgrootte', celTekst(s.cel)),
+    Object.prototype.hasOwnProperty.call(OMTREK_BRONNEN, s.omtrekBron) ? regel('Omtrek', OMTREK_BRONNEN[s.omtrekBron].replace(/^omtrek /, '')) : null,
     regel('Basisvlak', basis),
     Number.isFinite(u.rms) ? regel('Afwijking van de grond (RMS)', `${formatGetal(u.rms, 3)} m`) : null,
     regel('Drempel', `${formatGetal(Number.isFinite(s.drempel) ? s.drempel : 0.05, 2)} m`),
     Number.isFinite(u.oppervlak) ? regel('Oppervlak van de hoop', `${formatGetal(u.oppervlak, 1)} m²`) : null,
     Number.isFinite(u.aangevuld) ? regel('Aangevulde cellen', `${formatGetal(u.aangevuld * 100, 0)}%`) : null,
+    Number.isInteger(u.uitschieters) && u.uitschieters > 0 ? regel('Losse uitschieters genegeerd', `${u.uitschieters} ${u.uitschieters === 1 ? 'cel' : 'cellen'}`) : null,
+    Number.isFinite(u.perCm) && u.perCm > 0
+      ? regel('Gevoeligheid', `elke centimeter dat de scan de buitenkant te ruim legt, scheelt ongeveer ${u.perCm < 1 ? `${formatGetal(u.perCm * 1000, 0)} liter` : `${formatGetal(u.perCm, 1)} m³`}`)
+      : null,
   ];
 }
 
@@ -148,7 +155,10 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
       hoop.datum ? [el('dt', {}, 'Datum meting'), el('dd', {}, formatDatum(hoop.datum))] : null,
       hoop.locatie ? [el('dt', {}, 'Locatie'), el('dd', {}, hoop.locatie)] : null,
       hoop.gps ? [el('dt', {}, 'GPS-positie'), el('dd', {}, gpsTekst(hoop.gps))] : null,
-      el('dt', {}, 'Volume'), el('dd', {}, r.volume === null ? (isScan(hoop) ? 'geen scan' : 'maten onvolledig') : [el('span', { class: 'heel' }, `${formatGetal(r.volume, 1)} m³`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigma, 1)} m³`)]),
+      el('dt', {}, 'Volume'), el('dd', {}, r.volume === null ? (isScan(hoop) ? 'geen scan' : 'maten onvolledig') : [
+        el('span', { class: 'heel' }, `${formatGetal(r.volume, 1)} m³`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigma, 1)} m³`),
+        r.volume > 0 && r.volume < 1 ? [' ', el('span', { class: 'heel' }, `(= ${inhoudTekst(r.volume, r.volume)} ± ${inhoudTekst(r.sigma, r.volume)})`)] : null,
+      ]),
       el('dt', {}, 'Gewicht'), el('dd', {}, r.ton === null ? '–' : [el('span', { class: 'heel' }, `${formatGetal(r.ton, 1)} ton`), ' ', el('span', { class: 'heel' }, `± ${formatGetal(r.sigmaTon, 1)} ton`)]),
     ),
     hoop.notities ? el('p', {}, el('strong', {}, 'Notities: '), hoop.notities) : null,
@@ -174,7 +184,7 @@ export function maakRapport({ project, hopen, instellingen, gemaakt = new Date()
     metB ? el('li', {}, 'Methode B: maten uit een foto, geschaald met een referentie van bekende lengte. Aangenomen is dat de camera haaks op de hoop stond en de referentie even ver weg stond als de hoop. Per fotomaat is 3% marge gerekend, plus de onzekerheid van de gezette punten.') : null,
     metC ? el('li', {}, 'Methode C: hoogte = ooghoogte + horizontale afstand × tan(hoek), met de afstand tot recht onder de top. Gerekend is met ± 1° voor de hoek (meer als de metingen meer spreiden) en de opgegeven meetfout van de afstand. Aangenomen is vlak terrein tussen meter en hoop.') : null,
     metB || metC ? el('li', {}, 'Bij een gemeten maat vervangt de marge van de foto of de kantelsensor de vaste meetonzekerheid per maat.') : null,
-    metD ? el('li', {}, 'Methode D: volume uit een scan (puntenwolk). De punten zijn per cel van een raster gemiddeld; lege cellen binnen de omtrek zijn aangevuld uit de buurcellen. Het basisvlak is met de kleinste kwadraten gefit op de grond langs de omtrek, waarbij afwijkende punten (meer dan 2σ) afvallen, of ligt horizontaal op een opgegeven hoogte. Alleen cellen die meer dan de drempel boven het basisvlak liggen, tellen mee.') : null,
+    metD ? el('li', {}, 'Methode D: volume uit een scan (puntenwolk). De punten zijn per cel van een raster gemiddeld; lege cellen binnen de omtrek zijn aangevuld uit de buurcellen. Cellen met één of twee losse punten die duidelijk boven al hun buren zweven, tellen als leeg. Het basisvlak is met de kleinste kwadraten gefit op de grond in een strook langs de binnenkant van de omtrek (hooguit 0,5 m breed, smaller bij een kleine omtrek), waarbij afwijkende punten (meer dan 2σ) afvallen, of ligt horizontaal op een opgegeven hoogte. Alleen cellen die meer dan de drempel boven het basisvlak liggen, tellen mee.') : null,
     metD ? el('li', {}, 'Bij een scan combineert de marge de afwijking van de grond ten opzichte van het basisvlak (oppervlak × RMS) en het verschil met een twee keer zo grove cel, kwadratisch opgeteld. De schaal en de volledigheid van de scan zelf zitten niet in de marge. De marge is indicatief en geen garantie.') : null,
     hopen.length > 1 ? el('li', {}, 'Bij het totaal zijn de marges van de hopen als onafhankelijk opgeteld.') : null,
     el('li', {}, 'De dichtheid is een indicatieve waarde. De onzekerheid in de dichtheid zit niet in de marge.'),
